@@ -1,0 +1,92 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/provider-copilot"
+publisher_id = "pub-oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "GitHub Copilot API provider (Slot 1, Device-Code OAuth, short-lived Copilot session token exchange, GitHub.com & GitHub Enterprise, Chat Completions & Responses dialects, billing-mode & X-Initiator routing)"
+
+[[interfaces]]
+slot = "provider"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "streaming_sse",
+    "json_fallback",
+    "parallel_tool_calls",
+    "responses_dialect",
+    "device_code_oauth",
+    "session_token_exchange",
+    "enterprise_host",
+    "billing_mode_detection",
+    "multimodal_images",
+    "replay_attachments",
+]
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://github.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://api.github.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://api.githubcopilot.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://api.individual.githubcopilot.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://api.business.githubcopilot.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://api.enterprise.githubcopilot.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "copilot-github-oauth"
+destination_origin = "https://api.github.com"
+operation = "http_bearer_auth"
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "copilot-session-token"
+destination_origin = "https://api.githubcopilot.com"
+operation = "http_bearer_auth"
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "copilot-session-token"
+destination_origin = "https://api.individual.githubcopilot.com"
+operation = "http_bearer_auth"
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "copilot-session-token"
+destination_origin = "https://api.business.githubcopilot.com"
+operation = "http_bearer_auth"
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "copilot-session-token"
+destination_origin = "https://api.enterprise.githubcopilot.com"
+operation = "http_bearer_auth"
