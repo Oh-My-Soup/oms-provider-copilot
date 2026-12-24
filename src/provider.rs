@@ -1,0 +1,881 @@
+//! [`CopilotProvider`] implementing [`oms_sdk::Provider`] (OMS v2 Slot 1,
+//! `provider_id = "github-copilot"`) strictly over the brokered
+//! [`oms_sdk::HttpCredentialBroker`] boundary with Device-Code OAuth + short-lived
+//! `copilot_internal/v2/token` session exchange, GitHub.com + GitHub Enterprise support,
+//! billing-mode & `X-Initiator` routing, Chat Completions + Responses streaming dialects,
+//! bounded pre-delta retry, and multimodal `ImageRef` support (RFC-0001 §4.3, §4.4 Slot 1,
+//! R9–R11, R19, B4, B5).
+
+use std::{
+    collections::BTreeMap,
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use oms_contracts::{
+    ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions,
+    ProjectionConstraints, ProviderAccountAffinity, ProviderEvent, ProviderRequestPlan,
+    ProviderTurnResult, SecretHandleId,
+};
+use oms_provider_support::{
+    ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ProjectionOutline,
+    ReplayPayloadStore, ResponseBody, RetryPolicy, RetryableHttpOutcome, classify_http_response,
+    estimate_plan_tokens, evaluate_empty_completion_retry, execute_pre_delta_with_retry,
+};
+use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
+use tokio::sync::mpsc;
+
+use crate::{
+    auth::CopilotSessionManager,
+    config::{
+        Clock, CopilotConfig, EpochProvider, LogicalCallIdAllocator, PROVIDER_ID,
+        PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock,
+    },
+    encode::{
+        ContributionResolver, EncodeOptions, EncodedCopilotRequest, RequestReplayStrategy,
+        encode_copilot_request_with_options,
+    },
+    error::{CopilotError, ERROR_FORMAT},
+    headers::{COPILOT_CHAT_INTEGRATION_ID, COPILOT_CLI_INTEGRATION_ID, CopilotBillingMode},
+    parse::{
+        CopilotFrameParser, CopilotTurnOutcome, ParseContext, StagedTurnOutcome, ThinkingCallback,
+        parse_copilot_body_staged,
+    },
+};
+
+type RetrySleepFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type RetrySleepFn = Arc<dyn Fn(Duration) -> RetrySleepFuture + Send + Sync>;
+
+/// GitHub Copilot streaming provider implementing [`oms_sdk::Provider`] (OMS v2 Slot 1).
+///
+/// # Security Boundaries (RFC-0001 R19, B5)
+/// - Holds ZERO raw GitHub OAuth tokens or Copilot session tokens anywhere in memory or `Debug`.
+/// - Operates either with an opaque static [`SecretHandleId`] via [`Self::new`] or with an
+///   expiry-aware auto-refreshing [`CopilotSessionManager`] via [`Self::with_session_manager`].
+/// - Delegates `Authorization: Bearer <token>` injection exclusively to
+///   [`oms_sdk::HttpCredentialBroker`] with [`oms_contracts::RedirectPolicy::DenyAll`] by default.
+pub struct CopilotProvider {
+    config: CopilotConfig,
+    http_broker: Arc<dyn HttpCredentialBroker>,
+    session_manager: Option<Arc<CopilotSessionManager>>,
+    epoch_provider: Arc<dyn EpochProvider>,
+    clock: Arc<dyn Clock>,
+    contribution_resolver: Option<Arc<dyn ContributionResolver>>,
+    image_resolver: Option<Arc<dyn ImagePayloadResolver>>,
+    thinking_callback: Option<ThinkingCallback>,
+    replay_store: Option<Arc<dyn ReplayPayloadStore>>,
+    cancel_signal: CancelSignal,
+    retry_sleep: Option<RetrySleepFn>,
+    learned_integration_id: Mutex<Option<String>>,
+    connection_epoch: AtomicU64,
+    logical_call_ids: LogicalCallIdAllocator,
+}
+
+impl fmt::Debug for CopilotProvider {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let learned = self
+            .learned_integration_id
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        formatter
+            .debug_struct("CopilotProvider")
+            .field("config", &self.config)
+            .field("has_session_manager", &self.session_manager.is_some())
+            .field("learned_integration_id", &learned)
+            .field("connection_epoch", &self.connection_epoch())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CopilotProvider {
+    /// Construct a validated [`CopilotProvider`] in static pre-brokered mode using an opaque
+    /// [`SecretHandleId`] already registered inside `http_broker`.
+    pub fn new(
+        config: CopilotConfig,
+        http_broker: Arc<dyn HttpCredentialBroker>,
+    ) -> Result<Self, CopilotError> {
+        config.validate()?;
+        if config.secret_handle.is_none() {
+            return Err(CopilotError::InvalidConfig(
+                "CopilotProvider::new requires config.secret_handle; use CopilotProvider::with_session_manager for dynamic session token exchange"
+                    .to_owned(),
+            ));
+        }
+        Ok(Self {
+            config,
+            http_broker,
+            session_manager: None,
+            epoch_provider: Arc::new(StaticEpochProvider::default()),
+            clock: Arc::new(SystemClock),
+            contribution_resolver: None,
+            image_resolver: None,
+            thinking_callback: None,
+            replay_store: None,
+            cancel_signal: CancelSignal::never(),
+            retry_sleep: None,
+            learned_integration_id: Mutex::new(None),
+            connection_epoch: AtomicU64::new(ConnectionEpoch::initial().as_u64()),
+            logical_call_ids: LogicalCallIdAllocator::default(),
+        })
+    }
+
+    /// Construct a validated [`CopilotProvider`] backed by an auto-refreshing
+    /// [`CopilotSessionManager`] (`copilot_internal/v2/token` exchange + `ScopedHttpCredentialBroker`).
+    ///
+    /// Automatically binds `http_broker` to `session_manager.broker()` and `epoch_provider` to
+    /// the broker's live [`oms_security_runtime::LiveEpochFence`] so handle rotations and
+    /// revocations stay seamlessly synchronized.
+    pub fn with_session_manager(
+        config: CopilotConfig,
+        session_manager: Arc<CopilotSessionManager>,
+    ) -> Result<Self, CopilotError> {
+        config.validate()?;
+        let broker_arc = Arc::clone(session_manager.broker());
+        let epoch_provider: Arc<dyn EpochProvider> = Arc::new(broker_arc.epochs().clone());
+        let http_broker: Arc<dyn HttpCredentialBroker> = broker_arc;
+        Ok(Self {
+            config,
+            http_broker,
+            session_manager: Some(session_manager),
+            epoch_provider,
+            clock: Arc::new(SystemClock),
+            contribution_resolver: None,
+            image_resolver: None,
+            thinking_callback: None,
+            replay_store: None,
+            cancel_signal: CancelSignal::never(),
+            retry_sleep: None,
+            learned_integration_id: Mutex::new(None),
+            connection_epoch: AtomicU64::new(ConnectionEpoch::initial().as_u64()),
+            logical_call_ids: LogicalCallIdAllocator::default(),
+        })
+    }
+
+    /// Supply a live runtime [`EpochProvider`] stamped onto every [`HttpBrokerRequest`].
+    pub fn with_epoch_provider(mut self, epoch_provider: Arc<dyn EpochProvider>) -> Self {
+        self.epoch_provider = epoch_provider;
+        self
+    }
+
+    /// Supply a deterministic [`Clock`] (e.g. [`crate::FixedClock`] for tests).
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Supply an optional [`ContributionResolver`] for frozen [`oms_contracts::InjectionReceipt`]s.
+    pub fn with_contribution_resolver(mut self, resolver: Arc<dyn ContributionResolver>) -> Self {
+        self.contribution_resolver = Some(resolver);
+        self
+    }
+
+    /// Supply an optional [`ImagePayloadResolver`] for multimodal
+    /// [`oms_contracts::ContentBlock::ImageRef`] payloads.
+    pub fn with_image_resolver(mut self, resolver: Arc<dyn ImagePayloadResolver>) -> Self {
+        self.image_resolver = Some(resolver);
+        self
+    }
+
+    /// Override the bounded pre-delta transient HTTP and empty-completion [`RetryPolicy`].
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.config.retry_policy = retry_policy;
+        self
+    }
+
+    /// Attach a cooperative [`CancelSignal`] checked before retry attempts and during retry waits.
+    pub fn with_cancel_signal(mut self, cancel_signal: CancelSignal) -> Self {
+        self.cancel_signal = cancel_signal;
+        self
+    }
+
+    /// Inject a custom async sleep function for retry backoff delays (defaults to
+    /// `tokio::time::sleep`).
+    pub fn with_retry_sleep<F, Fut>(mut self, sleep: F) -> Self
+    where
+        F: Fn(Duration) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.retry_sleep = Some(Arc::new(move |delay| Box::pin(sleep(delay))));
+        self
+    }
+
+    /// Attach an optional live [`ThinkingCallback`] invoked on every extracted reasoning delta.
+    pub fn with_thinking_callback(mut self, callback: ThinkingCallback) -> Self {
+        self.thinking_callback = Some(callback);
+        self
+    }
+
+    /// Persist replay attachment payloads into `store`.
+    pub fn with_replay_store(mut self, store: Arc<dyn ReplayPayloadStore>) -> Self {
+        self.replay_store = Some(store);
+        self
+    }
+
+    /// Override the initial [`ConnectionEpoch`].
+    pub fn with_connection_epoch(self, epoch: ConnectionEpoch) -> Self {
+        self.connection_epoch
+            .store(epoch.as_u64(), Ordering::Release);
+        self
+    }
+
+    /// Start internal [`LogicalCallId`] allocation from a specific checked ID.
+    pub fn with_initial_logical_call_id(mut self, first_id: LogicalCallId) -> Self {
+        self.logical_call_ids = LogicalCallIdAllocator::new(first_id);
+        self
+    }
+
+    /// Borrow the provider's immutable configuration.
+    pub const fn config(&self) -> &CopilotConfig {
+        &self.config
+    }
+
+    /// Borrow the attached [`CopilotSessionManager`], when operating in dynamic session mode.
+    pub fn session_manager(&self) -> Option<&Arc<CopilotSessionManager>> {
+        self.session_manager.as_ref()
+    }
+
+    /// Return the provider's active [`ConnectionEpoch`].
+    pub fn connection_epoch(&self) -> ConnectionEpoch {
+        ConnectionEpoch::new(self.connection_epoch.load(Ordering::Acquire))
+    }
+
+    /// Return the currently learned working `Copilot-Integration-Id` surface, if any.
+    pub fn learned_integration_id(&self) -> Option<String> {
+        self.learned_integration_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Build the brokered [`HttpBrokerRequest`] for an encoded Copilot request using the supplied
+    /// opaque `secret_handle` and `account_affinity`.
+    ///
+    /// Strictly delegates `Authorization: Bearer <secret>` injection to
+    /// [`HttpCredentialBroker`] and NEVER embeds raw secrets in `headers` or `body`.
+    pub fn build_http_request(
+        &self,
+        encoded: &EncodedCopilotRequest,
+        secret_handle: &SecretHandleId,
+        account_affinity: &ProviderAccountAffinity,
+    ) -> Result<HttpBrokerRequest, CopilotError> {
+        let body_bytes = serde_json::to_vec(&encoded.body)
+            .map_err(|error| CopilotError::Json(error.to_string()))?;
+        let epochs = self.epoch_provider.current_epochs();
+
+        Ok(HttpBrokerRequest {
+            method: "POST".to_owned(),
+            url: encoded.endpoint_url.clone(),
+            headers: encoded.headers.clone(),
+            body: body_bytes,
+            secret_handle: Some(secret_handle.clone()),
+            credential_header: Some("authorization".to_owned()),
+            credential_prefix: Some("Bearer ".to_owned()),
+            credential_scope: Some(CredentialScope {
+                provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                account: account_affinity.clone(),
+            }),
+            redirect_policy: self.config.redirect_policy.clone(),
+            timeout_ms: self.config.timeout_ms,
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+    }
+
+    /// Compute provider-specific [`ProjectionConstraints`] preserving atomic
+    /// `(tool_call, tool_result)` exchange groups, protected spans, and warm prefix boundaries.
+    pub fn compute_projection_constraints(
+        &self,
+        plan: &ProviderRequestPlan,
+    ) -> ProjectionConstraints {
+        let mut outline = ProjectionOutline::new(&plan.messages);
+        outline.mark_exchange_ends();
+        let estimated_input_cost = estimate_plan_tokens(
+            plan,
+            self.config.instructions_override.as_deref(),
+            !self.config.strip_thinking_history,
+        );
+        outline.into_constraints(
+            &[
+                "preserve_atomic_tool_call_result_pairs",
+                "require_unique_non_empty_native_call_ids",
+                "isolate_copilot_session_and_authorization_domain",
+            ],
+            estimated_input_cost,
+        )
+    }
+
+    /// Execute a streaming Copilot turn returning canonical [`ProviderTurnResult`] plus resolved
+    /// Copilot initiator, billing mode, integration surface, and durable replay payload.
+    pub async fn stream_turn_detailed(
+        &self,
+        plan: ProviderRequestPlan,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<CopilotTurnOutcome, CopilotError> {
+        self.stream_turn_detailed_with_options(plan, ModelRequestOptions::new(), event_tx)
+            .await
+    }
+
+    /// Like [`Self::stream_turn_detailed`], applying Wave 0 [`ModelRequestOptions`].
+    pub async fn stream_turn_detailed_with_options(
+        &self,
+        plan: ProviderRequestPlan,
+        options: ModelRequestOptions,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<CopilotTurnOutcome, CopilotError> {
+        options.validate()?;
+        let conn_epoch = self.connection_epoch();
+        let policy = self.config.retry_policy;
+        let state = RetryAttemptState {
+            plan: &plan,
+            options: &options,
+            conn_epoch,
+            force_full_history: AtomicBool::new(false),
+            session_refreshed_on_401: AtomicBool::new(false),
+            identity_fallback_used: AtomicBool::new(false),
+            empty_retries_used: AtomicU32::new(0),
+            cumulative_wait_ms: AtomicU64::new(0),
+            policy,
+            event_tx: &event_tx,
+        };
+
+        let staged = execute_pre_delta_with_retry(
+            &policy,
+            &self.cancel_signal,
+            self.clock.as_ref(),
+            |delay| {
+                let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+                saturating_add_u64(&state.cumulative_wait_ms, delay_ms);
+                self.sleep_for_retry(delay)
+            },
+            |_attempt_num| self.run_single_attempt(&state),
+        )
+        .await
+        .map_err(|retry_err| match retry_err {
+            PreDeltaRetryError::Cancelled => CopilotError::Broker(SdkError::Cancelled(
+                "Copilot turn cancelled during pre-delta retry".to_owned(),
+            )),
+            PreDeltaRetryError::Attempt(err) => err,
+        })?;
+
+        staged.commit(&event_tx, self.replay_store.as_deref()).await
+    }
+
+    /// Execute a streaming Copilot turn returning the strongly typed [`CopilotError`].
+    pub async fn stream_turn_typed(
+        &self,
+        plan: ProviderRequestPlan,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, CopilotError> {
+        self.stream_turn_detailed(plan, event_tx)
+            .await
+            .map(|outcome| outcome.turn)
+    }
+
+    /// Execute a streaming Copilot turn with [`ModelRequestOptions`], returning the strongly typed
+    /// [`CopilotError`].
+    pub async fn stream_turn_typed_with_options(
+        &self,
+        plan: ProviderRequestPlan,
+        options: ModelRequestOptions,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, CopilotError> {
+        self.stream_turn_detailed_with_options(plan, options, event_tx)
+            .await
+            .map(|outcome| outcome.turn)
+    }
+
+    async fn resolve_active_credentials(
+        &self,
+        force_refresh: bool,
+    ) -> Result<ActiveCredentials, CopilotError> {
+        if let Some(ref manager) = self.session_manager {
+            let lease = if force_refresh {
+                manager.force_refresh_session().await?
+            } else {
+                manager.ensure_session().await?
+            };
+            return Ok(ActiveCredentials {
+                secret_handle: lease.secret_handle,
+                account_affinity: lease.account_affinity,
+                api_base_url_override: Some(lease.api_base_url),
+                billing_mode_override: Some(lease.billing.mode),
+            });
+        }
+        let Some(ref handle) = self.config.secret_handle else {
+            return Err(CopilotError::InvalidConfig(
+                "no Copilot secret handle or session manager configured".to_owned(),
+            ));
+        };
+        Ok(ActiveCredentials {
+            secret_handle: handle.clone(),
+            account_affinity: self.config.account_affinity.clone(),
+            api_base_url_override: None,
+            billing_mode_override: None,
+        })
+    }
+
+    async fn run_single_attempt(
+        &self,
+        state: &RetryAttemptState<'_>,
+    ) -> PreDeltaAttemptOutcome<StagedTurnOutcome, CopilotError> {
+        let mut creds = match self.resolve_active_credentials(false).await {
+            Ok(active) => active,
+            Err(err) => return classify_attempt_error(err, false),
+        };
+
+        let cached_integration = self.learned_integration_id();
+        let force_full = state.force_full_history.load(Ordering::Acquire);
+        let mut encoded = match self.encode(
+            state.plan,
+            state.options,
+            &creds,
+            cached_integration.as_deref(),
+            force_full,
+        ) {
+            Ok(req) => req,
+            Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
+        };
+
+        let mut opened = match self.open_response(&encoded, &creds).await {
+            Ok(outcome) => outcome,
+            Err(err) => return classify_attempt_error(err, false),
+        };
+
+        // 1. Responses continuation expired -> fall back once to full canonical history.
+        if encoded.strategy == RequestReplayStrategy::Continuation
+            && opened.as_ref().is_err_and(|rejection| {
+                is_continuation_expired_http_error(rejection.status, &rejection.body)
+            })
+        {
+            state.force_full_history.store(true, Ordering::Release);
+            encoded = match self.encode(
+                state.plan,
+                state.options,
+                &creds,
+                cached_integration.as_deref(),
+                true,
+            ) {
+                Ok(reencoded) => reencoded,
+                Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
+            };
+            opened = match self.open_response(&encoded, &creds).await {
+                Ok(outcome) => outcome,
+                Err(err) => return classify_attempt_error(err, false),
+            };
+        }
+
+        // 2. HTTP 401 in dynamic session mode -> force-refresh Copilot session token once pre-delta.
+        if self.session_manager.is_some()
+            && opened
+                .as_ref()
+                .is_err_and(|rejection| rejection.status == 401)
+            && !state.session_refreshed_on_401.swap(true, Ordering::AcqRel)
+        {
+            creds = match self.resolve_active_credentials(true).await {
+                Ok(refreshed) => refreshed,
+                Err(err) => return classify_attempt_error(err, false),
+            };
+            encoded = match self.encode(
+                state.plan,
+                state.options,
+                &creds,
+                cached_integration.as_deref(),
+                state.force_full_history.load(Ordering::Acquire),
+            ) {
+                Ok(reencoded) => reencoded,
+                Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
+            };
+            opened = match self.open_response(&encoded, &creds).await {
+                Ok(outcome) => outcome,
+                Err(err) => return classify_attempt_error(err, false),
+            };
+        }
+
+        // 3. Client-identity denial (403 or 400 `model_not_supported`) -> retry once across
+        //    `copilot-chat` <-> `copilot-developer-cli` when no explicit override was pinned.
+        if self.config.integration_id_override.is_none()
+            && opened.as_ref().is_err_and(|rejection| {
+                is_copilot_identity_denial(rejection.status, &rejection.body)
+            })
+            && !state.identity_fallback_used.swap(true, Ordering::AcqRel)
+        {
+            let alternate_id = alternate_integration_id(&encoded.integration_id);
+            if let Some(next_id) = alternate_id {
+                let reencoded = match self.encode(
+                    state.plan,
+                    state.options,
+                    &creds,
+                    Some(next_id),
+                    state.force_full_history.load(Ordering::Acquire),
+                ) {
+                    Ok(req) => req,
+                    Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
+                };
+                match self.open_response(&reencoded, &creds).await {
+                    Ok(Ok(resp)) => {
+                        encoded = reencoded;
+                        *self
+                            .learned_integration_id
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some(next_id.to_owned());
+                        opened = Ok(resp);
+                    }
+                    Ok(Err(rejection)) => {
+                        *self
+                            .learned_integration_id
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = None;
+                        opened = Err(rejection);
+                    }
+                    Err(err) => return classify_attempt_error(err, false),
+                }
+            }
+        }
+
+        let mut response = match opened {
+            Ok(resp) => resp,
+            Err(rejection) => {
+                let now_unix_ms = self.clock.now_unix_ms();
+                return match classify_http_response(
+                    rejection.status,
+                    &rejection.headers,
+                    now_unix_ms,
+                    &state.policy,
+                ) {
+                    RetryableHttpOutcome::Retryable { retry_after, .. } => {
+                        PreDeltaAttemptOutcome::RetryableError {
+                            error: rejection.into_error(),
+                            emitted_any_delta: false,
+                            retry_after,
+                        }
+                    }
+                    RetryableHttpOutcome::NonRetryable { .. } | RetryableHttpOutcome::Success => {
+                        PreDeltaAttemptOutcome::FatalError(rejection.into_error())
+                    }
+                };
+            }
+        };
+
+        let parse_ctx = ParseContext {
+            dialect: encoded.dialect,
+            connection_epoch: state.conn_epoch,
+            turn_id: state.plan.turn_id,
+            covered_entries: encoded.covered_entries,
+            base_projection_digest: encoded.next_projection_digest,
+            compatibility_key: encoded.compatibility_key,
+            delivered_injection_ids: encoded.delivered_injection_ids,
+            authorization_domain: state.plan.authorization_domain.clone(),
+            initiator: encoded.initiator,
+            billing_mode: encoded.billing_mode,
+            integration_id: encoded.integration_id,
+            now_unix_ms: self.clock.now_unix_ms(),
+            continuation_ttl_ms: self.config.continuation_ttl_ms,
+        };
+        let thinking_callback = self.thinking_callback.as_ref();
+
+        let is_sse = match response.is_sse().await {
+            Ok(flag) => flag,
+            Err(sdk_err) => return classify_attempt_error(CopilotError::Broker(sdk_err), false),
+        };
+
+        let (staged, emitted_any_delta) = if is_sse {
+            let mut parser = CopilotFrameParser::new_retry_aware(
+                &parse_ctx,
+                &self.logical_call_ids,
+                state.event_tx,
+                thinking_callback,
+            );
+            let mut frames = response.into_frames();
+            loop {
+                match frames.next_frame().await {
+                    Ok(Some(frame)) => match parser.push(&frame).await {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(err) => {
+                            return classify_attempt_error(err, parser.emitted_any_delta());
+                        }
+                    },
+                    Ok(None) => break,
+                    Err(frame_err) => {
+                        return classify_attempt_error(
+                            CopilotError::from(frame_err),
+                            parser.emitted_any_delta(),
+                        );
+                    }
+                }
+            }
+            let emitted = parser.emitted_any_delta();
+            match parser.finish_staged() {
+                Ok(staged) => (staged, emitted),
+                Err(err) => return classify_attempt_error(err, emitted),
+            }
+        } else {
+            let body_bytes = match response.read_to_end().await {
+                Ok(bytes) => bytes,
+                Err(sdk_err) => {
+                    return classify_attempt_error(CopilotError::Broker(sdk_err), false);
+                }
+            };
+            let (staged_res, emitted) = parse_copilot_body_staged(
+                &body_bytes,
+                &parse_ctx,
+                &self.logical_call_ids,
+                state.event_tx,
+                thinking_callback,
+            )
+            .await;
+            match staged_res {
+                Ok(staged) => (staged, emitted),
+                Err(err) => return classify_attempt_error(err, emitted),
+            }
+        };
+
+        let used = state.empty_retries_used.load(Ordering::Acquire);
+        let waited = Duration::from_millis(state.cumulative_wait_ms.load(Ordering::Acquire));
+        if evaluate_empty_completion_retry(
+            &staged.outcome.turn,
+            emitted_any_delta,
+            used,
+            waited,
+            &state.policy,
+            0.0,
+        )
+        .should_retry()
+        {
+            saturating_inc_u32(&state.empty_retries_used);
+            PreDeltaAttemptOutcome::EmptyCompletion {
+                result: staged,
+                emitted_any_delta,
+            }
+        } else {
+            PreDeltaAttemptOutcome::Completed(staged)
+        }
+    }
+
+    fn sleep_for_retry(&self, delay: Duration) -> RetrySleepFuture {
+        if let Some(ref custom_sleep) = self.retry_sleep {
+            custom_sleep(delay)
+        } else {
+            Box::pin(tokio::time::sleep(delay))
+        }
+    }
+
+    fn encode(
+        &self,
+        plan: &ProviderRequestPlan,
+        model_options: &ModelRequestOptions,
+        creds: &ActiveCredentials,
+        cached_integration_id: Option<&str>,
+        force_full_history: bool,
+    ) -> Result<EncodedCopilotRequest, CopilotError> {
+        let mut options = EncodeOptions::new(self.clock.now_unix_ms())
+            .with_connection_epoch(self.connection_epoch())
+            .with_model_options(model_options)
+            .with_force_full_history_fallback(force_full_history)
+            .with_active_secret_handle(creds.secret_handle.as_str());
+        if let Some(ref api_url) = creds.api_base_url_override {
+            options = options.with_api_base_url_override(api_url);
+        }
+        if let Some(mode) = creds.billing_mode_override {
+            options = options.with_billing_mode_override(mode);
+        }
+        if let Some(integration_id) = cached_integration_id {
+            options = options.with_cached_integration_id(integration_id);
+        }
+        if let Some(ref resolver) = self.contribution_resolver {
+            options = options.with_contribution_resolver(resolver.as_ref());
+        }
+        if let Some(ref image_resolver) = self.image_resolver {
+            options = options.with_image_resolver(image_resolver.as_ref());
+        }
+        encode_copilot_request_with_options(&self.config, plan, &options)
+    }
+
+    async fn open_response(
+        &self,
+        encoded: &EncodedCopilotRequest,
+        creds: &ActiveCredentials,
+    ) -> Result<Result<ResponseBody, HttpRejection>, CopilotError> {
+        let request =
+            self.build_http_request(encoded, &creds.secret_handle, &creds.account_affinity)?;
+        let mut stream_response = self.http_broker.execute_http_stream(request).await?;
+        let status = stream_response.status;
+        if (200..300).contains(&status) {
+            return Ok(Ok(ResponseBody::new(stream_response)));
+        }
+        let headers = std::mem::take(&mut stream_response.headers);
+        let body = ResponseBody::new(stream_response).read_error_body().await;
+        Ok(Err(HttpRejection {
+            status,
+            headers,
+            body,
+        }))
+    }
+}
+
+#[async_trait]
+impl Provider for CopilotProvider {
+    fn provider_id(&self) -> &str {
+        PROVIDER_ID
+    }
+
+    async fn projection_constraints(
+        &self,
+        plan: &ProviderRequestPlan,
+    ) -> Result<ProjectionConstraints, SdkError> {
+        Ok(self.compute_projection_constraints(plan))
+    }
+
+    async fn stream_turn(
+        &self,
+        plan: ProviderRequestPlan,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        self.stream_turn_typed(plan, event_tx)
+            .await
+            .map_err(SdkError::from)
+    }
+
+    async fn stream_turn_with_options(
+        &self,
+        plan: ProviderRequestPlan,
+        options: ModelRequestOptions,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        self.stream_turn_typed_with_options(plan, options, event_tx)
+            .await
+            .map_err(SdkError::from)
+    }
+}
+
+struct ActiveCredentials {
+    secret_handle: SecretHandleId,
+    account_affinity: ProviderAccountAffinity,
+    api_base_url_override: Option<String>,
+    billing_mode_override: Option<CopilotBillingMode>,
+}
+
+struct RetryAttemptState<'a> {
+    plan: &'a ProviderRequestPlan,
+    options: &'a ModelRequestOptions,
+    conn_epoch: ConnectionEpoch,
+    force_full_history: AtomicBool,
+    session_refreshed_on_401: AtomicBool,
+    identity_fallback_used: AtomicBool,
+    empty_retries_used: AtomicU32,
+    cumulative_wait_ms: AtomicU64,
+    policy: RetryPolicy,
+    event_tx: &'a mpsc::Sender<ProviderEvent>,
+}
+
+fn classify_attempt_error(
+    error: CopilotError,
+    emitted_any_delta: bool,
+) -> PreDeltaAttemptOutcome<StagedTurnOutcome, CopilotError> {
+    if is_retryable_transport_error(&error) {
+        PreDeltaAttemptOutcome::RetryableError {
+            error,
+            emitted_any_delta,
+            retry_after: None,
+        }
+    } else {
+        PreDeltaAttemptOutcome::FatalError(error)
+    }
+}
+
+const fn is_retryable_transport_error(error: &CopilotError) -> bool {
+    matches!(
+        error,
+        CopilotError::Broker(SdkError::TimedOut(_) | SdkError::ConnectionLost(_))
+    )
+}
+
+fn alternate_integration_id(current: &str) -> Option<&'static str> {
+    if current == COPILOT_CHAT_INTEGRATION_ID {
+        Some(COPILOT_CLI_INTEGRATION_ID)
+    } else if current == COPILOT_CLI_INTEGRATION_ID {
+        Some(COPILOT_CHAT_INTEGRATION_ID)
+    } else {
+        None
+    }
+}
+
+fn saturating_add_u64(counter: &AtomicU64, delta: u64) {
+    let mut current = counter.load(Ordering::Acquire);
+    while let Err(observed) = counter.compare_exchange_weak(
+        current,
+        current.saturating_add(delta),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        current = observed;
+    }
+}
+
+fn saturating_inc_u32(counter: &AtomicU32) {
+    let mut current = counter.load(Ordering::Acquire);
+    while let Err(observed) = counter.compare_exchange_weak(
+        current,
+        current.saturating_add(1),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        current = observed;
+    }
+}
+
+struct HttpRejection {
+    status: u16,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl HttpRejection {
+    fn into_error(self) -> CopilotError {
+        let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&self.body);
+        CopilotError::HttpStatus {
+            status: self.status,
+            provider_code,
+            body_excerpt: crate::error::scrub_copilot_error_text(&body_excerpt),
+        }
+    }
+}
+
+/// Whether an HTTP error indicates a Copilot client-identity denial (`403` or `400` with
+/// `error.code == "model_not_supported"`), eligible for one-shot surface fallback.
+pub fn is_copilot_identity_denial(status: u16, body: &[u8]) -> bool {
+    if status == 403 {
+        return true;
+    }
+    if status != 400 {
+        return false;
+    }
+    let (code, _) = ERROR_FORMAT.read_http_error(body);
+    code.as_deref()
+        .is_some_and(|raw| raw.eq_ignore_ascii_case("model_not_supported"))
+}
+
+/// Whether an error response indicates that the server no longer holds `previous_response_id`
+/// (RFC-0001 Scenario 12).
+pub fn is_continuation_expired_http_error(status: u16, body: &[u8]) -> bool {
+    if status != 404 && status != 400 {
+        return false;
+    }
+    let (code, message) = ERROR_FORMAT.read_http_error(body);
+    let code = code.unwrap_or_default().to_ascii_lowercase();
+    let message = message.to_ascii_lowercase();
+    code == "previous_response_not_found"
+        || code == "response_not_found"
+        || message.contains("previous_response")
+        || message.contains("previous response")
+        || (status == 404 && (message.contains("not found") || message.contains("expired")))
+}
