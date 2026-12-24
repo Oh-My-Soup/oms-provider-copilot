@@ -1110,3 +1110,527 @@ async fn explicit_integration_id_override_never_falls_back_on_forbidden_and_prov
 
     server.await.expect("server done");
 }
+
+#[tokio::test]
+async fn sse_and_json_provider_errors_scrub_copilot_session_hmac_and_github_tokens() {
+    let secret_session = "tid=leak_tid_111;exp=1799999999;sku=copilot_pro;hmac=leak_hmac_222";
+    let secret_oauth = "gho_leak_oauth_333";
+    let alloc = LogicalCallIdAllocator::default();
+
+    // 1. Chat Completions SSE error frame
+    let chat_sse_err = format!(
+        "data: {}\n\n",
+        json!({
+            "error": {
+                "code": format!("bad_{secret_oauth}"),
+                "message": format!("Authorization: Bearer {secret_session} rejected {secret_oauth}")
+            }
+        })
+    );
+    let (tx1, _rx1) = mpsc::channel(16);
+    let err1 = parse_copilot_stream(
+        chat_sse_err.as_bytes(),
+        &sample_parse_context(CopilotApiDialect::ChatCompletions),
+        &alloc,
+        &tx1,
+        None,
+    )
+    .await
+    .expect_err("chat SSE error");
+
+    // 2. Responses SSE `error` event
+    let resp_sse_err = format!(
+        "event: error\ndata: {}\n\n",
+        json!({
+            "type": "error",
+            "error": {
+                "code": format!("code_{secret_session}"),
+                "message": format!("failed with {secret_session}")
+            }
+        })
+    );
+    let (tx2, _rx2) = mpsc::channel(16);
+    let err2 = parse_copilot_stream(
+        resp_sse_err.as_bytes(),
+        &sample_parse_context(CopilotApiDialect::Responses),
+        &alloc,
+        &tx2,
+        None,
+    )
+    .await
+    .expect_err("responses SSE error");
+
+    // 3. Responses SSE `response.failed` event
+    let resp_failed_err = format!(
+        "event: response.failed\ndata: {}\n\n",
+        json!({
+            "type": "response.failed",
+            "response": {
+                "error": {
+                    "code": "auth_failed",
+                    "message": format!("invalid hmac=leak_hmac_222 and {secret_oauth}")
+                }
+            }
+        })
+    );
+    let (tx3, _rx3) = mpsc::channel(16);
+    let err3 = parse_copilot_stream(
+        resp_failed_err.as_bytes(),
+        &sample_parse_context(CopilotApiDialect::Responses),
+        &alloc,
+        &tx3,
+        None,
+    )
+    .await
+    .expect_err("responses failed event");
+
+    // 4. Non-streaming JSON error body
+    let json_err = serde_json::to_vec(&json!({
+        "error": {
+            "code": format!("err_{secret_oauth}"),
+            "message": format!("Bearer {secret_session} rejected")
+        }
+    }))
+    .expect("serialize json error");
+    let (tx4, _rx4) = mpsc::channel(16);
+    let err4 = oms_provider_copilot::parse_copilot_body(
+        &json_err,
+        &sample_parse_context(CopilotApiDialect::ChatCompletions),
+        &alloc,
+        &tx4,
+        None,
+    )
+    .await
+    .expect_err("json body error");
+
+    for err in [err1, err2, err3, err4] {
+        assert!(matches!(err, CopilotError::ProviderError { .. }));
+        let rendered = format!("{err} | {err:?}");
+        assert!(!rendered.contains("leak_tid_111"), "leaked tid: {rendered}");
+        assert!(
+            !rendered.contains("leak_hmac_222"),
+            "leaked hmac: {rendered}"
+        );
+        assert!(
+            !rendered.contains(secret_oauth),
+            "leaked gho token: {rendered}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_continuation_falls_back_to_full_history_after_identity_denial_switch() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+
+    let captured = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let server_captured = Arc::clone(&captured);
+
+    let server = tokio::spawn(async move {
+        // Turn 1: succeeds on copilot-chat and mints resp_prev_403.
+        let (mut s1, _) = listener.accept().await.expect("accept 1");
+        let r1 = read_request(&mut s1).await;
+        server_captured.lock().expect("lock").push((
+            r1.headers
+                .get("copilot-integration-id")
+                .cloned()
+                .unwrap_or_default(),
+            serde_json::from_slice(&r1.body).expect("json 1"),
+        ));
+        write_chunked_sse(
+            &mut s1,
+            &[
+                b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_prev_403\"}}\n\n",
+                b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Turn 1\"}\n\n",
+                b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_prev_403\",\"status\":\"completed\"}}\n\n",
+            ],
+        )
+        .await;
+
+        // Turn 2 Req 1 (copilot-chat + continuation): 403 identity denial.
+        let (mut s2, _) = listener.accept().await.expect("accept 2");
+        let r2 = read_request(&mut s2).await;
+        server_captured.lock().expect("lock").push((
+            r2.headers
+                .get("copilot-integration-id")
+                .cloned()
+                .unwrap_or_default(),
+            serde_json::from_slice(&r2.body).expect("json 2"),
+        ));
+        write_http_json(
+            &mut s2,
+            "403 Forbidden",
+            &[],
+            &json!({ "error": { "code": "forbidden", "message": "chat surface denied" } }),
+        )
+        .await;
+
+        // Turn 2 Req 2 (copilot-developer-cli + continuation): 404 previous_response_not_found.
+        let (mut s3, _) = listener.accept().await.expect("accept 3");
+        let r3 = read_request(&mut s3).await;
+        server_captured.lock().expect("lock").push((
+            r3.headers
+                .get("copilot-integration-id")
+                .cloned()
+                .unwrap_or_default(),
+            serde_json::from_slice(&r3.body).expect("json 3"),
+        ));
+        write_http_json(
+            &mut s3,
+            "404 Not Found",
+            &[],
+            &json!({ "error": { "code": "previous_response_not_found", "message": "previous_response expired" } }),
+        )
+        .await;
+
+        // Turn 2 Req 3 (copilot-developer-cli + full canonical history): succeeds!
+        let (mut s4, _) = listener.accept().await.expect("accept 4");
+        let r4 = read_request(&mut s4).await;
+        server_captured.lock().expect("lock").push((
+            r4.headers
+                .get("copilot-integration-id")
+                .cloned()
+                .unwrap_or_default(),
+            serde_json::from_slice(&r4.body).expect("json 4"),
+        ));
+        write_chunked_sse(
+            &mut s4,
+            &[
+                b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_recovered_403_404\"}}\n\n",
+                b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Recovered after 403 then 404\"}\n\n",
+                b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_recovered_403_404\",\"status\":\"completed\"}}\n\n",
+            ],
+        )
+        .await;
+    });
+
+    let (provider, _broker) =
+        build_brokered_provider(&base_url, CopilotApiDialect::Responses, "tok");
+    let provider = provider.with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
+
+    let (tx1, _rx1) = mpsc::channel(32);
+    let turn1 = provider
+        .stream_turn(sample_plan("First prompt"), tx1)
+        .await
+        .expect("turn 1");
+    let continuation = turn1.continuation.expect("turn 1 continuation");
+
+    let mut plan2 = sample_plan("First prompt");
+    plan2.messages.push(CanonicalMessage {
+        entry_id: 2,
+        parent_entry_id: Some(1),
+        turn_id: TurnId::initial(),
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::Text {
+            text: "Turn 1".to_owned(),
+        }],
+        created_at_unix_ms: 1_700_000_000_100,
+        injection_receipts: Vec::new(),
+    });
+    plan2.messages.push(CanonicalMessage {
+        entry_id: 3,
+        parent_entry_id: Some(2),
+        turn_id: TurnId::initial(),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "Follow up".to_owned(),
+        }],
+        created_at_unix_ms: 1_700_000_000_200,
+        injection_receipts: Vec::new(),
+    });
+    plan2.continuation = Some(continuation);
+
+    let (tx2, _rx2) = mpsc::channel(32);
+    let outcome2 = provider
+        .stream_turn_detailed(plan2, tx2)
+        .await
+        .expect("turn 2 must fall back to full history after 403 switch -> 404");
+    assert_eq!(
+        outcome2.turn.response_id.as_deref(),
+        Some("resp_recovered_403_404")
+    );
+    assert_eq!(outcome2.integration_id, COPILOT_CLI_INTEGRATION_ID);
+    assert_eq!(
+        provider.learned_integration_id().as_deref(),
+        Some(COPILOT_CLI_INTEGRATION_ID)
+    );
+
+    {
+        let log = captured.lock().expect("lock");
+        assert_eq!(log.len(), 4);
+        assert_eq!(log[1].0, COPILOT_CHAT_INTEGRATION_ID);
+        assert_eq!(log[1].1["previous_response_id"], json!("resp_prev_403"));
+        assert_eq!(log[2].0, COPILOT_CLI_INTEGRATION_ID);
+        assert_eq!(log[2].1["previous_response_id"], json!("resp_prev_403"));
+        assert_eq!(log[3].0, COPILOT_CLI_INTEGRATION_ID);
+        assert!(log[3].1.get("previous_response_id").is_none());
+        assert_eq!(log[3].1["input"].as_array().expect("full input").len(), 3);
+    }
+
+    server.await.expect("server done");
+}
+
+#[tokio::test]
+async fn responses_continuation_falls_back_to_full_history_after_401_session_refresh() {
+    use oms_auth::{
+        CredentialSecret, CredentialStore, OAuthTokenSecret, ProviderId, SecretString,
+        VaultKeyLocator,
+    };
+    use oms_platform_user::vault::{MasterKeyBytes, MasterKeyStore, VaultError};
+    use oms_provider_copilot::{Clock, CopilotEndpoints, CopilotSessionManager, SystemClock};
+
+    struct LocalKeyStore {
+        key: Mutex<Option<MasterKeyBytes>>,
+    }
+
+    impl MasterKeyStore for LocalKeyStore {
+        fn load_key(
+            &self,
+            _service: &str,
+            _account: &str,
+        ) -> Result<Option<MasterKeyBytes>, VaultError> {
+            Ok(self.key.lock().expect("lock").clone())
+        }
+
+        fn store_key(
+            &self,
+            _service: &str,
+            _account: &str,
+            key: &MasterKeyBytes,
+        ) -> Result<(), VaultError> {
+            *self.key.lock().expect("lock") = Some(key.clone());
+            Ok(())
+        }
+
+        fn delete_key(&self, _service: &str, _account: &str) -> Result<bool, VaultError> {
+            Ok(self.key.lock().expect("lock").take().is_some())
+        }
+    }
+
+    let base_ms = SystemClock.now_unix_ms().saturating_add(3_600_000);
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(base_ms));
+    let store = Arc::new(
+        CredentialStore::open_in_memory(
+            Arc::new(LocalKeyStore {
+                key: Mutex::new(Some(MasterKeyBytes::from_array([0x55; 32]))),
+            }),
+            VaultKeyLocator::default(),
+            Arc::clone(&clock),
+        )
+        .expect("open store"),
+    );
+    let meta = store
+        .upsert_credential(
+            &ProviderId::github_copilot(),
+            &CredentialSecret::oauth(OAuthTokenSecret::new(
+                SecretString::new("gho_401_then_404_secret").expect("secret"),
+            )),
+            false,
+        )
+        .expect("upsert");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+    let server_base_url = base_url.clone();
+
+    let captured_responses = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let server_captured = Arc::clone(&captured_responses);
+    let exchange_seq = Arc::new(AtomicUsize::new(0));
+    let server_exchanges = Arc::clone(&exchange_seq);
+
+    let server = tokio::spawn(async move {
+        // Expected sequence:
+        // 1. Exchange #1 (gen-1)
+        // 2. Turn 1 /responses (gen-1) -> 200 SSE minting resp_prev_401
+        // 3. Turn 2 /responses (gen-1, continuation) -> 401 Unauthorized
+        // 4. Exchange #2 (gen-2)
+        // 5. Turn 2 /responses (gen-2, continuation) -> 404 previous_response_not_found
+        // 6. Turn 2 /responses (gen-2, full history) -> 200 SSE
+        let mut resp_hit = 0usize;
+        for _ in 0..6 {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::with_capacity(4096);
+            let header_end = loop {
+                let mut tmp = [0u8; 1024];
+                let read_len = stream.read(&mut tmp).await.expect("read");
+                if read_len == 0 {
+                    break buf.len();
+                }
+                buf.extend_from_slice(&tmp[..read_len]);
+                if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let mut lines = header_str.split("\r\n");
+            let request_line = lines.next().unwrap_or("");
+            let path = request_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .to_owned();
+            let mut headers = BTreeMap::new();
+            let mut content_length = 0usize;
+            for line in lines {
+                if let Some((key, val)) = line.split_once(':') {
+                    let lower = key.trim().to_ascii_lowercase();
+                    let value = val.trim().to_owned();
+                    if lower == "content-length" {
+                        content_length = value.parse::<usize>().unwrap_or(0);
+                    }
+                    headers.insert(lower, value);
+                }
+            }
+            let already = buf.len().saturating_sub(header_end);
+            let mut body = buf[header_end..].to_vec();
+            if content_length > already {
+                let mut rest = vec![0u8; content_length - already];
+                stream.read_exact(&mut rest).await.expect("read body");
+                body.extend_from_slice(&rest);
+            }
+
+            if path == "/copilot_internal/v2/token" {
+                let seq = server_exchanges.fetch_add(1, Ordering::AcqRel) + 1;
+                let exp_secs = (base_ms / 1_000) + 1_800;
+                write_http_json(
+                    &mut stream,
+                    "200 OK",
+                    &[],
+                    &json!({
+                        "token": format!("tid=resp_gen_{seq};exp={exp_secs};hmac=mac_{seq}"),
+                        "expires_at": exp_secs,
+                        "refresh_in": 1500,
+                        "endpoints": { "api": server_base_url }
+                    }),
+                )
+                .await;
+            } else {
+                resp_hit += 1;
+                let auth = headers.get("authorization").cloned().unwrap_or_default();
+                let parsed: Value = serde_json::from_slice(&body).expect("responses JSON");
+                server_captured.lock().expect("lock").push((auth, parsed));
+                match resp_hit {
+                    1 => {
+                        write_chunked_sse(
+                            &mut stream,
+                            &[
+                                b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_prev_401\"}}\n\n",
+                                b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Turn 1\"}\n\n",
+                                b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_prev_401\",\"status\":\"completed\"}}\n\n",
+                            ],
+                        )
+                        .await;
+                    }
+                    2 => {
+                        write_http_json(
+                            &mut stream,
+                            "401 Unauthorized",
+                            &[],
+                            &json!({ "error": { "code": "token_expired", "message": "expired" } }),
+                        )
+                        .await;
+                    }
+                    3 => {
+                        write_http_json(
+                            &mut stream,
+                            "404 Not Found",
+                            &[],
+                            &json!({ "error": { "code": "previous_response_not_found", "message": "previous_response expired" } }),
+                        )
+                        .await;
+                    }
+                    _ => {
+                        write_chunked_sse(
+                            &mut stream,
+                            &[
+                                b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_recovered_401_404\"}}\n\n",
+                                b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Recovered after 401 then 404\"}\n\n",
+                                b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_recovered_401_404\",\"status\":\"completed\"}}\n\n",
+                            ],
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    });
+
+    let broker =
+        Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).expect("broker"));
+    let endpoints =
+        CopilotEndpoints::loopback_for_testing(CopilotHost::Public, &base_url, &base_url)
+            .expect("endpoints");
+    let manager = Arc::new(
+        CopilotSessionManager::new(Arc::clone(&store), meta.id, Arc::clone(&broker), endpoints)
+            .expect("manager")
+            .with_clock(Arc::clone(&clock)),
+    );
+
+    let config = CopilotConfig::for_session_manager(
+        CopilotHost::Public,
+        "gpt-5.4",
+        meta.account_affinity.clone(),
+    )
+    .with_dialect(CopilotApiDialect::Responses);
+    let provider = CopilotProvider::with_session_manager(config, Arc::clone(&manager))
+        .expect("provider")
+        .with_clock(Arc::clone(&clock));
+
+    let (tx1, _rx1) = mpsc::channel(32);
+    let turn1 = provider
+        .stream_turn(sample_plan("First prompt"), tx1)
+        .await
+        .expect("turn 1");
+    let continuation = turn1.continuation.expect("turn 1 continuation");
+
+    let mut plan2 = sample_plan("First prompt");
+    plan2.messages.push(CanonicalMessage {
+        entry_id: 2,
+        parent_entry_id: Some(1),
+        turn_id: TurnId::initial(),
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::Text {
+            text: "Turn 1".to_owned(),
+        }],
+        created_at_unix_ms: base_ms,
+        injection_receipts: Vec::new(),
+    });
+    plan2.messages.push(CanonicalMessage {
+        entry_id: 3,
+        parent_entry_id: Some(2),
+        turn_id: TurnId::initial(),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "Follow up".to_owned(),
+        }],
+        created_at_unix_ms: base_ms + 1,
+        injection_receipts: Vec::new(),
+    });
+    plan2.continuation = Some(continuation);
+
+    let (tx2, _rx2) = mpsc::channel(32);
+    let turn2 = provider
+        .stream_turn(plan2, tx2)
+        .await
+        .expect("turn 2 must fall back to full history after 401 refresh -> 404");
+    assert_eq!(turn2.response_id.as_deref(), Some("resp_recovered_401_404"));
+
+    {
+        let log = captured_responses.lock().expect("lock");
+        assert_eq!(log.len(), 4);
+        // Turn 2 Req 1: gen-1 + continuation
+        assert!(log[1].0.contains("resp_gen_1"));
+        assert_eq!(log[1].1["previous_response_id"], json!("resp_prev_401"));
+        // Turn 2 Req 2: gen-2 + continuation (after 401 refresh)
+        assert!(log[2].0.contains("resp_gen_2"));
+        assert_eq!(log[2].1["previous_response_id"], json!("resp_prev_401"));
+        // Turn 2 Req 3: gen-2 + full history (after 404 continuation expired)
+        assert!(log[3].0.contains("resp_gen_2"));
+        assert!(log[3].1.get("previous_response_id").is_none());
+        assert_eq!(log[3].1["input"].as_array().expect("full input").len(), 3);
+    }
+
+    server.await.expect("server done");
+}

@@ -28,8 +28,8 @@ use oms_auth::{
     BrokerRegistrationSpec, BrokeredCredentialHandle, CredentialId, CredentialSecret,
     CredentialStore, DEFAULT_REFRESH_WINDOW_MS, DeviceCodeFlowOptions, DeviceCodeGrant,
     DeviceCodePrompt, OAuthGrantMode, OAuthHttpTransport, OAuthProviderDescriptor,
-    OAuthRefreshCoordinator, OAuthSleeper, ProviderId, SecretString, StoredCredentialMeta,
-    TokenRequestEncoding, builtin_oauth_descriptor, poll_device_token, revoke_brokered_handle,
+    OAuthRefreshCoordinator, OAuthSleeper, ProviderId, StoredCredentialMeta, TokenRequestEncoding,
+    builtin_oauth_descriptor, poll_device_token, revoke_brokered_handle,
     start_device_authorization,
 };
 use oms_contracts::{
@@ -41,8 +41,10 @@ use oms_security_runtime::{
 };
 use serde_json::Value;
 use url::Url;
-use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
+mod token_response;
+
+use self::token_response::{ExchangedSessionToken, parse_token_exchange_response};
 use crate::{
     config::{DEFAULT_TIMEOUT_MS, PROVIDER_MODULE_ID},
     error::CopilotError,
@@ -62,9 +64,6 @@ pub const DEFAULT_SESSION_REFRESH_SKEW_MS: u64 = 120_000;
 
 /// Maximum accepted session token TTL (`CS-37`: 24 hours).
 pub const HARD_MAX_SESSION_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
-
-/// Threshold distinguishing Unix epoch seconds from Unix epoch milliseconds.
-const UNIX_MS_THRESHOLD: u64 = 1_000_000_000_000;
 
 /// Build the [`OAuthProviderDescriptor`] for GitHub Copilot RFC 8628 Device-Code OAuth targeting
 /// `host` (`github.com` or validated [`crate::EnterpriseHost`]).
@@ -302,7 +301,8 @@ pub struct CopilotSessionManager {
     timeout_ms: u64,
     cache: Mutex<Option<CopilotSessionLease>>,
     refresh_lock: tokio::sync::Mutex<()>,
-    next_generation: AtomicU64,
+    last_generation: AtomicU64,
+    last_exchange_id: AtomicU64,
 }
 
 impl fmt::Debug for CopilotSessionManager {
@@ -346,7 +346,8 @@ impl CopilotSessionManager {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             cache: Mutex::new(None),
             refresh_lock: tokio::sync::Mutex::new(()),
-            next_generation: AtomicU64::new(1),
+            last_generation: AtomicU64::new(0),
+            last_exchange_id: AtomicU64::new(0),
         })
     }
 
@@ -449,18 +450,38 @@ impl CopilotSessionManager {
                 return Ok(lease);
             }
         }
-        self.refresh_session_inner(false).await
+        self.refresh_session_inner(false, None).await
     }
 
     /// Force a fresh `/copilot_internal/v2/token` exchange (for example after an upstream HTTP 401),
     /// replacing and revoking any previous brokered session handle.
-    pub async fn force_refresh_session(&self) -> Result<CopilotSessionLease, CopilotError> {
-        self.refresh_session_inner(true).await
+    ///
+    /// When `rejected_handle` is supplied and the cached lease has already rotated to a different,
+    /// non-expired handle (e.g., refreshed by a concurrent turn that received HTTP 401 on the same
+    /// prior lease), adopts and returns that newer lease without issuing a redundant exchange or
+    /// revoking the sibling turn's active handle.
+    pub async fn force_refresh_session(
+        &self,
+        rejected_handle: Option<&SecretHandleId>,
+    ) -> Result<CopilotSessionLease, CopilotError> {
+        if let Some(rejected) = rejected_handle {
+            let now_ms = self.clock.now_unix_ms();
+            if let Some(lease) = self.cached_lease() {
+                if lease.secret_handle != *rejected && !lease.is_expired_at(now_ms) {
+                    return Ok(lease);
+                }
+            }
+        }
+        self.refresh_session_inner(true, rejected_handle).await
     }
 
     /// Probe `GET /copilot_internal/user` through [`ScopedHttpCredentialBroker`] using a temporary
     /// auto-revoked exchange handle and return the detected [`CopilotAccountInfo`].
+    ///
+    /// Serialized behind the manager's single-flight lock so temporary exchange handle revocation
+    /// and `capability_epoch` increments never race with concurrent session exchanges or probes.
     pub async fn probe_account_billing(&self) -> Result<CopilotAccountInfo, CopilotError> {
+        let _single_flight = self.refresh_lock.lock().await;
         let user_url = self.endpoints.user_account_url();
         let headers =
             build_github_token_exchange_headers(&self.editor_version, &self.editor_plugin_version)?;
@@ -483,7 +504,13 @@ impl CopilotSessionManager {
             capability_epoch: epochs.capability_epoch,
         };
 
-        let response = self.broker.execute_http(request).await?;
+        let response = match self.broker.execute_http(request).await {
+            Ok(resp) => resp,
+            Err(error) => {
+                drop(exchange_guard);
+                return Err(CopilotError::Broker(error));
+            }
+        };
         drop(exchange_guard);
 
         if !(200..300).contains(&response.status) {
@@ -510,16 +537,25 @@ impl CopilotSessionManager {
     async fn refresh_session_inner(
         &self,
         force_refresh: bool,
+        rejected_handle: Option<&SecretHandleId>,
     ) -> Result<CopilotSessionLease, CopilotError> {
         let _single_flight = self.refresh_lock.lock().await;
 
         let now_ms = self.clock.now_unix_ms();
-        if !force_refresh {
-            if let Some(lease) = self.cached_lease() {
-                if lease.is_fresh_at(now_ms) {
-                    return Ok(lease);
-                }
+        if let Some(lease) = self.cached_lease() {
+            let already_rotated =
+                rejected_handle.is_some_and(|rejected| lease.secret_handle != *rejected);
+            if (!force_refresh && lease.is_fresh_at(now_ms))
+                || (already_rotated && !lease.is_expired_at(now_ms))
+            {
+                return Ok(lease);
             }
+        }
+
+        if self.last_generation.load(Ordering::Acquire) == u64::MAX {
+            return Err(CopilotError::IdOverflow(
+                "Copilot session generation counter exhausted u64::MAX".to_owned(),
+            ));
         }
 
         if let Some(ref refresher) = self.oauth_refresher {
@@ -542,7 +578,8 @@ impl CopilotSessionManager {
             Err(error) => return Err(error),
         };
 
-        let generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
+        let generation =
+            allocate_checked_counter(&self.last_generation, "Copilot session generation")?;
         let session_handle = SecretHandleId::new(format!(
             "copilot-session:{}:{generation}",
             self.credential_id.as_u64()
@@ -628,8 +665,7 @@ impl CopilotSessionManager {
             capability_epoch: epochs.capability_epoch,
         };
 
-        let response = self.broker.execute_http(request).await;
-        let response = match response {
+        let response = match self.broker.execute_http(request).await {
             Ok(resp) => resp,
             Err(error) => {
                 drop(exchange_guard);
@@ -639,11 +675,13 @@ impl CopilotSessionManager {
         if !(200..300).contains(&response.status) {
             // Scrub BEFORE dropping `exchange_guard` so the broker's registered secret redaction
             // rule still covers the temporary GitHub OAuth credential literal!
-            let excerpt = self.broker.scrubbed_error_excerpt(&response, 256);
+            let scrubbed_body = self
+                .broker
+                .scrub_diagnostic(&String::from_utf8_lossy(&response.body));
             drop(exchange_guard);
             return Err(CopilotError::TokenExchangeFailed {
                 status: Some(response.status),
-                message: crate::error::scrub_copilot_error_text(&excerpt),
+                message: crate::error::scrub_copilot_error_text(&scrubbed_body),
             });
         }
         // Always revoke the temporary GitHub OAuth handle immediately after the exchange call.
@@ -667,6 +705,8 @@ impl CopilotSessionManager {
             CopilotError::InvalidEndpointUrl("invalid token exchange URL".to_owned())
         })?;
         let origin = canonical_origin(&parsed)?;
+        let exchange_id =
+            allocate_checked_counter(&self.last_exchange_id, "Copilot exchange handle")?;
         let spec = BrokerRegistrationSpec::bearer(PROVIDER_MODULE_ID, vec![origin])
             .with_allowed_path_prefixes(vec![
                 COPILOT_TOKEN_EXCHANGE_PATH.to_owned(),
@@ -675,7 +715,7 @@ impl CopilotSessionManager {
             .with_allowed_methods(vec!["GET".to_owned()])
             .with_max_redirect_policy(RedirectPolicy::DenyAll)
             .with_credential_header(DEFAULT_CREDENTIAL_HEADER, Some("token ".to_owned()))
-            .with_handle_namespace("copilot-exchange");
+            .with_handle_namespace(format!("copilot-ex-{exchange_id}"));
         let handle = self
             .store
             .register_in_broker(self.credential_id, &self.broker, &spec)?;
@@ -683,6 +723,20 @@ impl CopilotSessionManager {
             broker: &self.broker,
             handle,
         })
+    }
+}
+
+/// Checked non-wrapping monotonic `u64` allocator (`CS-36`: never wraps on `u64::MAX`).
+fn allocate_checked_counter(counter: &AtomicU64, label: &str) -> Result<u64, CopilotError> {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        let next = current.checked_add(1).ok_or_else(|| {
+            CopilotError::IdOverflow(format!("{label} counter exhausted u64::MAX"))
+        })?;
+        match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(next),
+            Err(observed) => current = observed,
+        }
     }
 }
 
@@ -697,223 +751,115 @@ impl Drop for ExchangeHandleGuard<'_> {
     }
 }
 
-/// Temporary zeroizing container for an exchanged Copilot session token.
-///
-/// Dropped and zeroized immediately after registering into [`ScopedHttpCredentialBroker`].
-struct ExchangedSessionToken {
-    raw_token: SecretString,
-    account_affinity: ProviderAccountAffinity,
-    api_base_url: String,
-    billing: CopilotAccountBilling,
-    expires_at_unix_ms: u64,
-    refresh_after_unix_ms: u64,
-}
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
 
-impl Drop for ExchangedSessionToken {
-    fn drop(&mut self) {
-        self.raw_token.zeroize();
-    }
-}
+    use oms_auth::{
+        CredentialSecret, CredentialStore, OAuthTokenSecret, ProviderId, SecretString,
+        VaultKeyLocator,
+    };
+    use oms_platform_user::vault::{MasterKeyBytes, MasterKeyStore, VaultError};
+    use oms_sdk::{Clock, FixedClock};
+    use oms_security_runtime::{LiveEpochFence, ScopedHttpCredentialBroker};
 
-impl ZeroizeOnDrop for ExchangedSessionToken {}
+    use super::{CopilotSessionManager, allocate_checked_counter};
+    use crate::{
+        error::CopilotError,
+        host::{CopilotEndpoints, CopilotHost},
+    };
 
-fn parse_token_exchange_response(
-    body: &[u8],
-    account_affinity: ProviderAccountAffinity,
-    endpoints: &CopilotEndpoints,
-    now_unix_ms: u64,
-    refresh_skew_ms: u64,
-) -> Result<ExchangedSessionToken, CopilotError> {
-    let payload: Value =
-        serde_json::from_slice(body).map_err(|_| CopilotError::TokenExchangeFailed {
-            status: Some(200),
-            message: "Copilot /copilot_internal/v2/token returned malformed JSON".to_owned(),
-        })?;
-    if !payload.is_object() {
-        return Err(CopilotError::TokenExchangeFailed {
-            status: Some(200),
-            message: "Copilot /copilot_internal/v2/token response was not a JSON object".to_owned(),
-        });
+    struct StaticTestKeyStore {
+        key: Mutex<Option<MasterKeyBytes>>,
     }
 
-    let raw_token_str = payload
-        .get("token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| CopilotError::TokenExchangeFailed {
-            status: Some(200),
-            message: "Copilot token exchange response missing `token`".to_owned(),
-        })?;
-
-    let token_metadata = extract_session_token_metadata(raw_token_str);
-    let raw_token = SecretString::new(raw_token_str.to_owned())?;
-
-    let refresh_in_ms = payload
-        .get("refresh_in")
-        .and_then(Value::as_u64)
-        .filter(|secs| *secs > 0)
-        .map(|secs| secs.saturating_mul(1_000).min(HARD_MAX_SESSION_TTL_MS));
-
-    let raw_expires = payload
-        .get("expires_at")
-        .and_then(Value::as_u64)
-        .or(token_metadata.exp_unix_secs);
-
-    let expires_at_unix_ms = match raw_expires {
-        Some(value) if value >= UNIX_MS_THRESHOLD => {
-            value.min(now_unix_ms.saturating_add(HARD_MAX_SESSION_TTL_MS))
+    impl MasterKeyStore for StaticTestKeyStore {
+        fn load_key(
+            &self,
+            _service: &str,
+            _account: &str,
+        ) -> Result<Option<MasterKeyBytes>, VaultError> {
+            Ok(self.key.lock().expect("lock").clone())
         }
-        Some(secs) if secs > 0 => secs
-            .saturating_mul(1_000)
-            .min(now_unix_ms.saturating_add(HARD_MAX_SESSION_TTL_MS)),
-        _ => match refresh_in_ms {
-            Some(delta_ms) => now_unix_ms.saturating_add(delta_ms),
-            None => {
-                return Err(CopilotError::TokenExchangeFailed {
-                    status: Some(200),
-                    message:
-                        "Copilot token exchange response missing valid `expires_at` or `refresh_in`"
-                            .to_owned(),
-                });
-            }
-        },
-    };
 
-    if expires_at_unix_ms <= now_unix_ms {
-        return Err(CopilotError::TokenExchangeFailed {
-            status: Some(200),
-            message: "Copilot token exchange returned an already-expired session token".to_owned(),
-        });
-    }
+        fn store_key(
+            &self,
+            _service: &str,
+            _account: &str,
+            key: &MasterKeyBytes,
+        ) -> Result<(), VaultError> {
+            *self.key.lock().expect("lock") = Some(key.clone());
+            Ok(())
+        }
 
-    let skew_target = expires_at_unix_ms.saturating_sub(refresh_skew_ms);
-    let refresh_after_unix_ms = match refresh_in_ms {
-        Some(delta_ms) => now_unix_ms.saturating_add(delta_ms).min(skew_target),
-        None => skew_target,
-    }
-    .min(expires_at_unix_ms);
-
-    let advertised_api = payload
-        .pointer("/endpoints/api")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            payload
-                .pointer("/endpoints/proxy")
-                .and_then(Value::as_str)
-                .and_then(derive_api_from_proxy_endpoint)
-        })
-        .or_else(|| {
-            token_metadata
-                .proxy_endpoint
-                .as_deref()
-                .and_then(derive_api_from_proxy_endpoint)
-        });
-
-    let api_base_url = match advertised_api {
-        Some(url) => endpoints.validate_advertised_api_endpoint(&url)?,
-        None => endpoints.default_copilot_api_base_url().to_owned(),
-    };
-
-    let sku = payload
-        .get("sku")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .or(token_metadata.sku);
-    let copilot_plan = payload
-        .get("copilot_plan")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned);
-    let token_based_billing = read_token_based_billing(&payload);
-    let mode = detect_billing_mode(
-        copilot_plan.as_deref(),
-        sku.as_deref(),
-        Some(&api_base_url),
-        endpoints.host(),
-        payload.get("individual").and_then(Value::as_bool),
-        payload.get("enterprise").and_then(Value::as_bool),
-    );
-
-    Ok(ExchangedSessionToken {
-        raw_token,
-        account_affinity,
-        api_base_url,
-        billing: CopilotAccountBilling {
-            mode,
-            token_based_billing,
-            sku,
-            copilot_plan,
-        },
-        expires_at_unix_ms,
-        refresh_after_unix_ms,
-    })
-}
-
-struct ParsedTokenMetadata {
-    exp_unix_secs: Option<u64>,
-    sku: Option<String>,
-    proxy_endpoint: Option<String>,
-}
-
-/// Extract non-secret routing hints (`exp`, `sku`, `proxy-ep`) from semicolon-delimited Copilot
-/// session tokens without ever retaining secret token material (`tid`, `hmac`, etc.).
-fn extract_session_token_metadata(raw_token: &str) -> ParsedTokenMetadata {
-    let mut exp_unix_secs = None;
-    let mut sku = None;
-    let mut proxy_endpoint = None;
-    for part in raw_token.split(';') {
-        let Some((key, value)) = part.split_once('=') else {
-            continue;
-        };
-        match key.trim() {
-            "exp" => {
-                if let Ok(parsed) = value.trim().parse::<u64>() {
-                    exp_unix_secs = Some(parsed);
-                }
-            }
-            "sku" => {
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    sku = Some(trimmed.to_owned());
-                }
-            }
-            "proxy-ep" => {
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    proxy_endpoint = Some(trimmed.to_owned());
-                }
-            }
-            _ => {}
+        fn delete_key(&self, _service: &str, _account: &str) -> Result<bool, VaultError> {
+            Ok(self.key.lock().expect("lock").take().is_some())
         }
     }
-    ParsedTokenMetadata {
-        exp_unix_secs,
-        sku,
-        proxy_endpoint,
-    }
-}
 
-fn derive_api_from_proxy_endpoint(raw_proxy: &str) -> Option<String> {
-    let trimmed = raw_proxy.trim();
-    if trimmed.is_empty() {
-        return None;
+    #[test]
+    fn checked_counter_allocator_returns_id_overflow_without_wrapping() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(
+            allocate_checked_counter(&counter, "generation"),
+            Ok(u64::MAX)
+        );
+        assert!(matches!(
+            allocate_checked_counter(&counter, "generation"),
+            Err(CopilotError::IdOverflow(_))
+        ));
+        assert_eq!(counter.load(Ordering::Acquire), u64::MAX);
     }
-    let with_scheme = if trimmed.contains("://") {
-        trimmed.to_owned()
-    } else {
-        format!("https://{trimmed}")
-    };
-    let parsed = Url::parse(&with_scheme).ok()?;
-    let host = parsed.host_str()?;
-    let api_host = host
-        .strip_prefix("proxy.")
-        .map_or_else(|| host.to_owned(), |rest| format!("api.{rest}"));
-    Some(format!("https://{api_host}"))
+
+    #[tokio::test]
+    async fn session_manager_rejects_exhausted_generation_counter_with_id_overflow() {
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1_700_000_000_000));
+        let store = Arc::new(
+            CredentialStore::open_in_memory(
+                Arc::new(StaticTestKeyStore {
+                    key: Mutex::new(Some(MasterKeyBytes::from_array([0x11; 32]))),
+                }),
+                VaultKeyLocator::default(),
+                Arc::clone(&clock),
+            )
+            .expect("open store"),
+        );
+        let meta = store
+            .upsert_credential(
+                &ProviderId::github_copilot(),
+                &CredentialSecret::oauth(OAuthTokenSecret::new(
+                    SecretString::new("gho_overflow_check").expect("secret"),
+                )),
+                false,
+            )
+            .expect("upsert");
+
+        let broker = Arc::new(
+            ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).expect("create broker"),
+        );
+        let endpoints = CopilotEndpoints::for_host(CopilotHost::Public);
+        let manager = CopilotSessionManager::new(store, meta.id, broker, endpoints)
+            .expect("create manager")
+            .with_clock(clock);
+
+        manager.last_generation.store(u64::MAX, Ordering::Release);
+        assert!(matches!(
+            manager.ensure_session().await,
+            Err(CopilotError::IdOverflow(_))
+        ));
+        assert!(matches!(
+            manager.force_refresh_session(None).await,
+            Err(CopilotError::IdOverflow(_))
+        ));
+
+        manager.last_generation.store(0, Ordering::Release);
+        manager.last_exchange_id.store(u64::MAX, Ordering::Release);
+        assert!(matches!(
+            manager.probe_account_billing().await,
+            Err(CopilotError::IdOverflow(_))
+        ));
+    }
 }

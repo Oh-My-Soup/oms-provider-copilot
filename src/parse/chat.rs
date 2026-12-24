@@ -1,7 +1,7 @@
 //! Chat Completions (`/chat/completions`) wire parser for GitHub Copilot.
 
 use oms_contracts::ProviderEvent;
-use oms_provider_support::{SseFrame, ThinkingCallback, parse_chat_token_usage, scrub_error_label};
+use oms_provider_support::{SseFrame, ThinkingCallback, parse_chat_token_usage};
 use serde_json::Value;
 
 use super::{
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     config::LogicalCallIdAllocator,
-    error::{CopilotError, ERROR_FORMAT, MalformedCorrelationKind},
+    error::{CopilotError, ERROR_FORMAT, MalformedCorrelationKind, scrub_copilot_error_label},
 };
 
 pub(super) async fn process_chat_sse_frame(
@@ -220,12 +220,12 @@ async fn ingest_chat_delta(
                         return Err(CopilotError::MalformedNativeCorrelation {
                             kind: MalformedCorrelationKind::ConflictingCallId,
                             logical_call_ids: vec![existing.logical_call_id],
-                            native_call_id: Some(scrub_error_label(inc)),
+                            native_call_id: Some(scrub_copilot_error_label(inc)),
                             detail: format!(
                                 "streamed tool_calls[{index}] ({}) supplied conflicting native id `{}` (previously `{}`); batch rejected before execution",
                                 existing.logical_call_id,
-                                scrub_error_label(inc),
-                                scrub_error_label(ex)
+                                scrub_copilot_error_label(inc),
+                                scrub_copilot_error_label(ex)
                             ),
                         });
                     }

@@ -30,6 +30,7 @@ use oms_provider_support::{
     estimate_plan_tokens, evaluate_empty_completion_retry, execute_pre_delta_with_retry,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
+use oms_security_runtime::ScopedHttpCredentialBroker;
 use tokio::sync::mpsc;
 
 use crate::{
@@ -42,13 +43,17 @@ use crate::{
         ContributionResolver, EncodeOptions, EncodedCopilotRequest, RequestReplayStrategy,
         encode_copilot_request_with_options,
     },
-    error::{CopilotError, ERROR_FORMAT},
+    error::{CopilotError, ERROR_FORMAT, scrub_error_with_broker},
     headers::{COPILOT_CHAT_INTEGRATION_ID, COPILOT_CLI_INTEGRATION_ID, CopilotBillingMode},
     parse::{
         CopilotFrameParser, CopilotTurnOutcome, ParseContext, StagedTurnOutcome, ThinkingCallback,
         parse_copilot_body_staged,
     },
 };
+
+/// Upper bound on pre-delta HTTP recovery re-dispatches within a single attempt (`CS-37`):
+/// at most one 401 session refresh, one Responses continuation fallback, and one surface switch.
+const MAX_PRE_DELTA_RECOVERY_HOPS: usize = 3;
 
 type RetrySleepFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type RetrySleepFn = Arc<dyn Fn(Duration) -> RetrySleepFuture + Send + Sync>;
@@ -341,6 +346,7 @@ impl CopilotProvider {
             force_full_history: AtomicBool::new(false),
             session_refreshed_on_401: AtomicBool::new(false),
             identity_fallback_used: AtomicBool::new(false),
+            active_integration_id: Mutex::new(self.learned_integration_id()),
             empty_retries_used: AtomicU32::new(0),
             cumulative_wait_ms: AtomicU64::new(0),
             policy,
@@ -393,13 +399,26 @@ impl CopilotProvider {
             .map(|outcome| outcome.turn)
     }
 
+    fn diagnostic_broker(&self) -> Option<&ScopedHttpCredentialBroker> {
+        self.session_manager
+            .as_deref()
+            .map(|manager| manager.broker().as_ref())
+    }
+
+    fn scrub_error(&self, error: CopilotError) -> CopilotError {
+        match self.diagnostic_broker() {
+            Some(broker) => scrub_error_with_broker(error, broker),
+            None => error,
+        }
+    }
+
     async fn resolve_active_credentials(
         &self,
-        force_refresh: bool,
+        rejected_handle: Option<&SecretHandleId>,
     ) -> Result<ActiveCredentials, CopilotError> {
         if let Some(ref manager) = self.session_manager {
-            let lease = if force_refresh {
-                manager.force_refresh_session().await?
+            let lease = if let Some(rejected) = rejected_handle {
+                manager.force_refresh_session(Some(rejected)).await?
             } else {
                 manager.ensure_session().await?
             };
@@ -427,139 +446,134 @@ impl CopilotProvider {
         &self,
         state: &RetryAttemptState<'_>,
     ) -> PreDeltaAttemptOutcome<StagedTurnOutcome, CopilotError> {
-        let mut creds = match self.resolve_active_credentials(false).await {
+        let mut creds = match self.resolve_active_credentials(None).await {
             Ok(active) => active,
-            Err(err) => return classify_attempt_error(err, false),
+            Err(err) => return classify_attempt_error(self.scrub_error(err), false),
         };
 
-        let cached_integration = self.learned_integration_id();
-        let force_full = state.force_full_history.load(Ordering::Acquire);
+        let mut active_integration = state
+            .active_integration_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut switched_integration_id: Option<&'static str> = None;
+
         let mut encoded = match self.encode(
             state.plan,
             state.options,
             &creds,
-            cached_integration.as_deref(),
-            force_full,
+            active_integration.as_deref(),
+            state.force_full_history.load(Ordering::Acquire),
         ) {
             Ok(req) => req,
-            Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
+            Err(err) => return PreDeltaAttemptOutcome::FatalError(self.scrub_error(err)),
         };
 
         let mut opened = match self.open_response(&encoded, &creds).await {
             Ok(outcome) => outcome,
-            Err(err) => return classify_attempt_error(err, false),
+            Err(err) => return classify_attempt_error(self.scrub_error(err), false),
         };
 
-        // 1. Responses continuation expired -> fall back once to full canonical history.
-        if encoded.strategy == RequestReplayStrategy::Continuation
-            && opened.as_ref().is_err_and(|rejection| {
-                is_continuation_expired_http_error(rejection.status, &rejection.body)
-            })
-        {
-            state.force_full_history.store(true, Ordering::Release);
-            encoded = match self.encode(
-                state.plan,
-                state.options,
-                &creds,
-                cached_integration.as_deref(),
-                true,
-            ) {
-                Ok(reencoded) => reencoded,
-                Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
+        // Bounded pre-delta recovery loop covering every order of one-shot HTTP recoveries:
+        // 401 session refresh, Responses expired-continuation full-history fallback, and
+        // 403 / 400 `model_not_supported` client-identity surface fallback.
+        for _ in 0..MAX_PRE_DELTA_RECOVERY_HOPS {
+            let Err(ref rejection) = opened else {
+                break;
             };
-            opened = match self.open_response(&encoded, &creds).await {
-                Ok(outcome) => outcome,
-                Err(err) => return classify_attempt_error(err, false),
-            };
-        }
 
-        // 2. HTTP 401 in dynamic session mode -> force-refresh Copilot session token once pre-delta.
-        if self.session_manager.is_some()
-            && opened
-                .as_ref()
-                .is_err_and(|rejection| rejection.status == 401)
-            && !state.session_refreshed_on_401.swap(true, Ordering::AcqRel)
-        {
-            creds = match self.resolve_active_credentials(true).await {
-                Ok(refreshed) => refreshed,
-                Err(err) => return classify_attempt_error(err, false),
-            };
+            if self.session_manager.is_some()
+                && rejection.status == 401
+                && !state.session_refreshed_on_401.swap(true, Ordering::AcqRel)
+            {
+                creds = match self
+                    .resolve_active_credentials(Some(&creds.secret_handle))
+                    .await
+                {
+                    Ok(refreshed) => refreshed,
+                    Err(err) => return classify_attempt_error(self.scrub_error(err), false),
+                };
+            } else if encoded.strategy == RequestReplayStrategy::Continuation
+                && is_continuation_expired_http_error(rejection.status, &rejection.body)
+                && !state.force_full_history.swap(true, Ordering::AcqRel)
+            {
+                // Re-encode below with `force_full_history = true`.
+            } else if self.config.integration_id_override.is_none()
+                && is_copilot_identity_denial(rejection.status, &rejection.body)
+                && !state.identity_fallback_used.swap(true, Ordering::AcqRel)
+            {
+                let Some(next_id) = alternate_integration_id(&encoded.integration_id) else {
+                    break;
+                };
+                active_integration = Some(next_id.to_owned());
+                state
+                    .active_integration_id
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone_from(&active_integration);
+                switched_integration_id = Some(next_id);
+            } else {
+                break;
+            }
+
             encoded = match self.encode(
                 state.plan,
                 state.options,
                 &creds,
-                cached_integration.as_deref(),
+                active_integration.as_deref(),
                 state.force_full_history.load(Ordering::Acquire),
             ) {
                 Ok(reencoded) => reencoded,
-                Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
+                Err(err) => return PreDeltaAttemptOutcome::FatalError(self.scrub_error(err)),
             };
             opened = match self.open_response(&encoded, &creds).await {
                 Ok(outcome) => outcome,
-                Err(err) => return classify_attempt_error(err, false),
+                Err(err) => return classify_attempt_error(self.scrub_error(err), false),
             };
         }
 
-        // 3. Client-identity denial (403 or 400 `model_not_supported`) -> retry once across
-        //    `copilot-chat` <-> `copilot-developer-cli` when no explicit override was pinned.
-        if self.config.integration_id_override.is_none()
-            && opened.as_ref().is_err_and(|rejection| {
-                is_copilot_identity_denial(rejection.status, &rejection.body)
-            })
-            && !state.identity_fallback_used.swap(true, Ordering::AcqRel)
-        {
-            let alternate_id = alternate_integration_id(&encoded.integration_id);
-            if let Some(next_id) = alternate_id {
-                let reencoded = match self.encode(
-                    state.plan,
-                    state.options,
-                    &creds,
-                    Some(next_id),
-                    state.force_full_history.load(Ordering::Acquire),
-                ) {
-                    Ok(req) => req,
-                    Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
-                };
-                match self.open_response(&reencoded, &creds).await {
-                    Ok(Ok(resp)) => {
-                        encoded = reencoded;
-                        *self
-                            .learned_integration_id
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner) = Some(next_id.to_owned());
-                        opened = Ok(resp);
-                    }
-                    Ok(Err(rejection)) => {
-                        *self
-                            .learned_integration_id
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner) = None;
-                        opened = Err(rejection);
-                    }
-                    Err(err) => return classify_attempt_error(err, false),
-                }
-            }
-        }
-
         let mut response = match opened {
-            Ok(resp) => resp,
+            Ok(resp) => {
+                if let Some(next_id) = switched_integration_id {
+                    *self
+                        .learned_integration_id
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(next_id.to_owned());
+                } else if state.identity_fallback_used.load(Ordering::Acquire) {
+                    if let Some(ref learned) = active_integration {
+                        *self
+                            .learned_integration_id
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some(learned.clone());
+                    }
+                }
+                resp
+            }
             Err(rejection) => {
                 let now_unix_ms = self.clock.now_unix_ms();
-                return match classify_http_response(
+                let outcome = classify_http_response(
                     rejection.status,
                     &rejection.headers,
                     now_unix_ms,
                     &state.policy,
-                ) {
+                );
+                let broker = self.diagnostic_broker();
+                return match outcome {
                     RetryableHttpOutcome::Retryable { retry_after, .. } => {
                         PreDeltaAttemptOutcome::RetryableError {
-                            error: rejection.into_error(),
+                            error: rejection.into_error(broker),
                             emitted_any_delta: false,
                             retry_after,
                         }
                     }
                     RetryableHttpOutcome::NonRetryable { .. } | RetryableHttpOutcome::Success => {
-                        PreDeltaAttemptOutcome::FatalError(rejection.into_error())
+                        if switched_integration_id.is_some() {
+                            *self
+                                .learned_integration_id
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) = None;
+                        }
+                        PreDeltaAttemptOutcome::FatalError(rejection.into_error(broker))
                     }
                 };
             }
@@ -601,13 +615,16 @@ impl CopilotProvider {
                         Ok(true) => break,
                         Ok(false) => {}
                         Err(err) => {
-                            return classify_attempt_error(err, parser.emitted_any_delta());
+                            return classify_attempt_error(
+                                self.scrub_error(err),
+                                parser.emitted_any_delta(),
+                            );
                         }
                     },
                     Ok(None) => break,
                     Err(frame_err) => {
                         return classify_attempt_error(
-                            CopilotError::from(frame_err),
+                            self.scrub_error(CopilotError::from(frame_err)),
                             parser.emitted_any_delta(),
                         );
                     }
@@ -616,7 +633,7 @@ impl CopilotProvider {
             let emitted = parser.emitted_any_delta();
             match parser.finish_staged() {
                 Ok(staged) => (staged, emitted),
-                Err(err) => return classify_attempt_error(err, emitted),
+                Err(err) => return classify_attempt_error(self.scrub_error(err), emitted),
             }
         } else {
             let body_bytes = match response.read_to_end().await {
@@ -635,7 +652,7 @@ impl CopilotProvider {
             .await;
             match staged_res {
                 Ok(staged) => (staged, emitted),
-                Err(err) => return classify_attempt_error(err, emitted),
+                Err(err) => return classify_attempt_error(self.scrub_error(err), emitted),
             }
         };
 
@@ -771,6 +788,7 @@ struct RetryAttemptState<'a> {
     force_full_history: AtomicBool,
     session_refreshed_on_401: AtomicBool,
     identity_fallback_used: AtomicBool,
+    active_integration_id: Mutex<Option<String>>,
     empty_retries_used: AtomicU32,
     cumulative_wait_ms: AtomicU64,
     policy: RetryPolicy,
@@ -840,12 +858,24 @@ struct HttpRejection {
 }
 
 impl HttpRejection {
-    fn into_error(self) -> CopilotError {
-        let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&self.body);
-        CopilotError::HttpStatus {
+    fn into_error(self, broker: Option<&ScopedHttpCredentialBroker>) -> CopilotError {
+        let scrubbed_body;
+        let raw_bytes = if let Some(broker) = broker {
+            scrubbed_body = broker.scrub_diagnostic(&String::from_utf8_lossy(&self.body));
+            scrubbed_body.as_bytes()
+        } else {
+            &self.body
+        };
+        let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(raw_bytes);
+        let error = CopilotError::HttpStatus {
             status: self.status,
             provider_code,
-            body_excerpt: crate::error::scrub_copilot_error_text(&body_excerpt),
+            body_excerpt,
+        };
+        if let Some(broker) = broker {
+            scrub_error_with_broker(error, broker)
+        } else {
+            error
         }
     }
 }

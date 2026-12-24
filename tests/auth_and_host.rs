@@ -1208,3 +1208,426 @@ async fn session_manager_uses_oauth_refresher_when_github_token_returns_401() {
 
     server.await.expect("server done");
 }
+
+#[tokio::test]
+async fn concurrent_billing_probe_and_session_exchange_never_collide_or_race_capability_epoch() {
+    let base_ms = future_base_unix_ms();
+    let clock = Arc::new(MutableClock::new(base_ms));
+    let store = Arc::new(
+        CredentialStore::open_in_memory(
+            Arc::new(InMemoryKeyStore::fixed()),
+            VaultKeyLocator::default(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .expect("open store"),
+    );
+
+    let meta = store
+        .upsert_credential(
+            &ProviderId::github_copilot(),
+            &CredentialSecret::oauth(
+                OAuthTokenSecret::new(
+                    SecretString::new("gho_concurrent_probe_exchange_secret").expect("secret"),
+                )
+                .with_account_id("race-user"),
+            ),
+            false,
+        )
+        .expect("upsert");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+    let server_base_url = base_url.clone();
+
+    let server = tokio::spawn(async move {
+        // Handle 1 token exchange + 2 billing probes concurrently scheduled by clients.
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let server_base = server_base_url.clone();
+            tokio::spawn(async move {
+                let req = read_http(&mut stream).await;
+                // Deliberate small delay so unlocked concurrent callers would overlap and
+                // drop each other's temporary exchange handles / bump capability_epoch.
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if req.path == "/copilot_internal/v2/token" {
+                    let exp_secs = (base_ms / 1_000) + 1_800;
+                    write_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "token": format!("tid=race_ok;exp={exp_secs};hmac=abcdef0123456789"),
+                            "expires_at": exp_secs,
+                            "refresh_in": 1500,
+                            "endpoints": { "api": server_base }
+                        }),
+                    )
+                    .await;
+                } else if req.path == "/copilot_internal/user" {
+                    write_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "copilot_plan": "enterprise",
+                            "token_based_billing": true,
+                            "endpoints": { "api": server_base }
+                        }),
+                    )
+                    .await;
+                }
+            });
+        }
+    });
+
+    let broker =
+        Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).expect("broker"));
+    let endpoints =
+        CopilotEndpoints::loopback_for_testing(CopilotHost::Public, &base_url, &base_url)
+            .expect("endpoints");
+    let manager = Arc::new(
+        CopilotSessionManager::new(Arc::clone(&store), meta.id, Arc::clone(&broker), endpoints)
+            .expect("manager")
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
+    );
+
+    let (lease_res, probe_a, probe_b) = tokio::join!(
+        manager.ensure_session(),
+        manager.probe_account_billing(),
+        manager.probe_account_billing(),
+    );
+
+    let lease = lease_res.expect("ensure_session must not fail with StaleEpoch/CapabilityDenied");
+    assert_eq!(lease.generation, 1);
+    assert_eq!(
+        probe_a.expect("first probe succeeds").billing.mode,
+        CopilotBillingMode::Enterprise
+    );
+    assert_eq!(
+        probe_b.expect("second probe succeeds").billing.mode,
+        CopilotBillingMode::Enterprise
+    );
+
+    server.await.expect("server done");
+}
+
+#[tokio::test]
+async fn concurrent_turns_hitting_401_coalesce_session_refresh_without_revoking_sibling_handle() {
+    let base_ms = future_base_unix_ms();
+    let clock = Arc::new(MutableClock::new(base_ms));
+    let store = Arc::new(
+        CredentialStore::open_in_memory(
+            Arc::new(InMemoryKeyStore::fixed()),
+            VaultKeyLocator::default(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .expect("open store"),
+    );
+
+    let meta = store
+        .upsert_credential(
+            &ProviderId::github_copilot(),
+            &CredentialSecret::oauth(
+                OAuthTokenSecret::new(
+                    SecretString::new("gho_coalesced_401_oauth_secret").expect("secret"),
+                )
+                .with_account_id("concurrent-401-user"),
+            ),
+            false,
+        )
+        .expect("upsert");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+
+    let exchange_count = Arc::new(AtomicUsize::new(0));
+    let retry_auth_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let server_exchanges = Arc::clone(&exchange_count);
+    let server_retries = Arc::clone(&retry_auth_headers);
+    let server_base_url = base_url.clone();
+    let initial_401_barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+    let server = tokio::spawn(async move {
+        // Expected requests:
+        // - Exchange #1 (initial gen-1 lease)
+        // - 2 concurrent /chat/completions using gen-1 -> both receive 401 simultaneously
+        // - Exchange #2 (single coalesced refresh to gen-2)
+        // - 2 /chat/completions retries using gen-2 -> both succeed
+        let mut handlers = Vec::new();
+        for _ in 0..6 {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let exchanges = Arc::clone(&server_exchanges);
+            let retries = Arc::clone(&server_retries);
+            let base = server_base_url.clone();
+            let barrier = Arc::clone(&initial_401_barrier);
+            handlers.push(tokio::spawn(async move {
+                let req = read_http(&mut stream).await;
+                if req.path == "/copilot_internal/v2/token" {
+                    let seq = exchanges.fetch_add(1, Ordering::AcqRel) + 1;
+                    // Slight delay during gen-2 exchange so Turn 2 queues behind Turn 1's lock.
+                    if seq == 2 {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                    let exp_secs = (base_ms / 1_000) + 1_800;
+                    write_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "token": format!("tid=session_gen_{seq};exp={exp_secs};hmac=mac_{seq}"),
+                            "expires_at": exp_secs,
+                            "refresh_in": 1500,
+                            "endpoints": { "api": base }
+                        }),
+                    )
+                    .await;
+                } else if req.path == "/chat/completions" {
+                    let auth = req
+                        .headers
+                        .get("authorization")
+                        .cloned()
+                        .unwrap_or_default();
+                    if auth.contains("session_gen_1") {
+                        // Hold until both concurrent turns have sent gen-1, then 401 both together.
+                        barrier.wait().await;
+                        write_json_response(
+                            &mut stream,
+                            "401 Unauthorized",
+                            &json!({ "error": { "code": "token_expired", "message": "expired" } }),
+                        )
+                        .await;
+                    } else {
+                        retries.lock().expect("lock retries").push(auth);
+                        // Hold briefly so a buggy Turn 2 revoking gen-2 would break Turn 1 mid-flight.
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        write_sse_response(
+                            &mut stream,
+                            &[
+                                "data: {\"id\":\"chatcmpl-coalesced\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Coalesced OK\"}}]}\n\n",
+                                "data: {\"id\":\"chatcmpl-coalesced\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: [DONE]\n\n",
+                            ],
+                        )
+                        .await;
+                    }
+                }
+            }));
+        }
+        for handle in handlers {
+            handle.await.expect("handler finished");
+        }
+    });
+
+    let broker =
+        Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).expect("broker"));
+    let endpoints =
+        CopilotEndpoints::loopback_for_testing(CopilotHost::Public, &base_url, &base_url)
+            .expect("endpoints");
+    let manager = Arc::new(
+        CopilotSessionManager::new(Arc::clone(&store), meta.id, Arc::clone(&broker), endpoints)
+            .expect("manager")
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
+    );
+
+    // Warm gen-1 lease so both concurrent turns start on generation 1.
+    let gen1 = manager.ensure_session().await.expect("initial gen-1");
+    assert_eq!(gen1.generation, 1);
+
+    let config = CopilotConfig::for_session_manager(
+        CopilotHost::Public,
+        "gpt-4.1",
+        meta.account_affinity.clone(),
+    );
+    let provider = Arc::new(
+        CopilotProvider::with_session_manager(config, Arc::clone(&manager))
+            .expect("provider")
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
+    );
+
+    let (tx_a, _rx_a) = mpsc::channel(32);
+    let (tx_b, _rx_b) = mpsc::channel(32);
+    let (res_a, res_b) = tokio::join!(
+        provider.stream_turn(minimal_user_plan("Turn A"), tx_a),
+        provider.stream_turn(minimal_user_plan("Turn B"), tx_b),
+    );
+
+    res_a.expect("Turn A recovers via shared gen-2 lease");
+    res_b.expect("Turn B recovers via shared gen-2 lease without revoking Turn A");
+
+    assert_eq!(
+        exchange_count.load(Ordering::Acquire),
+        2,
+        "concurrent 401s on gen-1 must coalesce into a single gen-2 exchange"
+    );
+    assert_eq!(
+        manager.cached_lease().expect("cached lease").generation,
+        2,
+        "cached lease must remain at generation 2"
+    );
+    {
+        let retries = retry_auth_headers.lock().expect("lock retries");
+        assert_eq!(retries.len(), 2);
+        assert!(
+            retries
+                .iter()
+                .all(|header| header.contains("session_gen_2")),
+            "both retries must use gen-2 token: {retries:?}"
+        );
+    }
+
+    server.await.expect("server done");
+}
+
+#[tokio::test]
+async fn http_status_and_sse_errors_scrub_copilot_session_hmac_and_registered_broker_literals() {
+    let base_ms = future_base_unix_ms();
+    let clock = Arc::new(MutableClock::new(base_ms));
+    let store = Arc::new(
+        CredentialStore::open_in_memory(
+            Arc::new(InMemoryKeyStore::fixed()),
+            VaultKeyLocator::default(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .expect("open store"),
+    );
+
+    let meta = store
+        .upsert_credential(
+            &ProviderId::github_copilot(),
+            &CredentialSecret::oauth(
+                OAuthTokenSecret::new(
+                    SecretString::new("gho_scrub_diag_oauth_secret").expect("secret"),
+                )
+                .with_account_id("scrub-user"),
+            ),
+            false,
+        )
+        .expect("upsert");
+
+    let opaque_session_secret = "opaque-registered-broker-literal-never-leak-777";
+    let real_format_token = "tid=echoed_tid_555;exp=1799999999;sku=copilot_pro;proxy-ep=proxy.individual.githubcopilot.com;hmac=deadbeefhmacsecret999";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+    let server_base_url = base_url.clone();
+
+    let server = tokio::spawn(async move {
+        // 1. Token exchange returning an unprefixed opaque session token (only broker literal
+        //    redaction knows this secret!).
+        let (mut s0, _) = listener.accept().await.expect("accept exchange");
+        let _ = read_http(&mut s0).await;
+        write_json_response(
+            &mut s0,
+            "200 OK",
+            &json!({
+                "token": opaque_session_secret,
+                "expires_at": (base_ms / 1_000) + 1_800,
+                "refresh_in": 1500,
+                "endpoints": { "api": server_base_url }
+            }),
+        )
+        .await;
+
+        // 2. HTTP 500 JSON echoing both the real Copilot session token (with hmac=) and the
+        //    registered opaque broker secret in both `code` and `message`.
+        let (mut s1, _) = listener.accept().await.expect("accept json 500");
+        let _ = read_http(&mut s1).await;
+        write_json_response(
+            &mut s1,
+            "500 Internal Server Error",
+            &json!({
+                "error": {
+                    "code": format!("code_{opaque_session_secret}_{real_format_token}"),
+                    "message": format!("Bearer {real_format_token} and {opaque_session_secret}")
+                }
+            }),
+        )
+        .await;
+
+        // 3. HTTP 500 plain-text raw body echoing both secrets.
+        let (mut s2, _) = listener.accept().await.expect("accept raw 500");
+        let _ = read_http(&mut s2).await;
+        let raw_body =
+            format!("upstream rejected Bearer {real_format_token} / {opaque_session_secret}");
+        let resp = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw_body}",
+            raw_body.len()
+        );
+        s2.write_all(resp.as_bytes()).await.expect("write raw 500");
+        s2.flush().await.expect("flush raw 500");
+
+        // 4. HTTP 200 SSE error frame echoing both secrets.
+        let (mut s3, _) = listener.accept().await.expect("accept sse error");
+        let _ = read_http(&mut s3).await;
+        let sse_err = format!(
+            "data: {}\n\n",
+            json!({
+                "error": {
+                    "code": format!("sse_{opaque_session_secret}"),
+                    "message": format!("stream failed for Bearer {real_format_token} and {opaque_session_secret}")
+                }
+            })
+        );
+        write_sse_response(&mut s3, &[&sse_err]).await;
+
+        // 5. HTTP 200 non-streaming JSON error body echoing both secrets.
+        let (mut s4, _) = listener.accept().await.expect("accept json body error");
+        let _ = read_http(&mut s4).await;
+        write_json_response(
+            &mut s4,
+            "200 OK",
+            &json!({
+                "error": {
+                    "code": format!("json_{real_format_token}"),
+                    "message": format!("body failed for {real_format_token} and {opaque_session_secret}")
+                }
+            }),
+        )
+        .await;
+    });
+
+    let broker =
+        Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).expect("broker"));
+    let endpoints =
+        CopilotEndpoints::loopback_for_testing(CopilotHost::Public, &base_url, &base_url)
+            .expect("endpoints");
+    let manager = Arc::new(
+        CopilotSessionManager::new(Arc::clone(&store), meta.id, Arc::clone(&broker), endpoints)
+            .expect("manager")
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
+    );
+
+    let config = CopilotConfig::for_session_manager(
+        CopilotHost::Public,
+        "gpt-4.1",
+        meta.account_affinity.clone(),
+    )
+    .with_retry_policy(oms_provider_copilot::RetryPolicy::no_retry());
+    let provider = CopilotProvider::with_session_manager(config, Arc::clone(&manager))
+        .expect("provider")
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+
+    for case in ["json_500", "raw_500", "sse_error", "json_body_error"] {
+        let (tx, _rx) = mpsc::channel(16);
+        let err = provider
+            .stream_turn_typed(minimal_user_plan(case), tx)
+            .await
+            .expect_err(&format!("{case} must fail"));
+        let rendered = format!("{err} | {err:?}");
+        assert!(
+            !rendered.contains(opaque_session_secret),
+            "{case} leaked registered broker secret literal: {rendered}"
+        );
+        assert!(
+            !rendered.contains("echoed_tid_555"),
+            "{case} leaked Copilot session tid: {rendered}"
+        );
+        assert!(
+            !rendered.contains("deadbeefhmacsecret999"),
+            "{case} leaked Copilot session hmac: {rendered}"
+        );
+    }
+
+    server.await.expect("server done");
+}

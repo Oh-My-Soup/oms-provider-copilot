@@ -11,7 +11,6 @@ use oms_contracts::{
 use oms_provider_support::{
     ReplayPayloadStore,
     call_correlation::{NativeCall, NativeCallIdFault, check_native_call_ids},
-    scrub_error_label,
 };
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
@@ -23,7 +22,7 @@ use super::{
 };
 use crate::{
     config::{CopilotApiDialect, PROVIDER_MODULE_ID},
-    error::{CopilotError, MalformedCorrelationKind},
+    error::{CopilotError, MalformedCorrelationKind, scrub_copilot_error_label},
 };
 
 /// Completed turn whose terminal events and replay blob are staged until committed (`R9`, `R13`).
@@ -187,7 +186,7 @@ pub(super) fn finalize_copilot_turn_staged(
                 native_call_id: None,
                 detail: format!(
                     "Copilot tool_call `{}` ({}) missing native id",
-                    scrub_error_label(&pending.tool_name),
+                    scrub_copilot_error_label(&pending.tool_name),
                     pending.logical_call_id
                 ),
             })?;
@@ -195,7 +194,7 @@ pub(super) fn finalize_copilot_turn_staged(
             CopilotError::MalformedNativeCorrelation {
                 kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                 logical_call_ids: vec![pending.logical_call_id],
-                native_call_id: Some(scrub_error_label(native_id_str)),
+                native_call_id: Some(scrub_copilot_error_label(native_id_str)),
                 detail: format!("invalid native tool_call id: {error}"),
             }
         })?;
@@ -221,7 +220,7 @@ pub(super) fn finalize_copilot_turn_staged(
             serde_json::from_str(raw_args).map_err(|error| {
                 CopilotError::MalformedResponse(format!(
                     "invalid JSON arguments for tool `{}` ({}): {error}",
-                    scrub_error_label(&pending.tool_name),
+                    scrub_copilot_error_label(&pending.tool_name),
                     pending.logical_call_id
                 ))
             })?
@@ -318,7 +317,7 @@ fn reject_cut_off_call(acc: &CopilotStreamAccumulator) -> Result<(), CopilotErro
         if serde_json::from_str::<IgnoredAny>(call.arguments()).is_err() {
             return Err(CopilotError::MalformedResponse(format!(
                 "the reply ended inside the arguments of tool call `{}`, so no call was run",
-                scrub_error_label(&call.tool_name)
+                scrub_copilot_error_label(&call.tool_name)
             )));
         }
     }
@@ -340,7 +339,7 @@ fn validate_tool_call_batch(
             native_call_id: None,
             detail: format!(
                 "host-owned tool_call `{}` assigned {} has missing or empty native id; batch rejected fail-closed",
-                scrub_error_label(call.tool_name),
+                scrub_copilot_error_label(call.tool_name),
                 call.logical_call_id
             ),
         },
@@ -351,10 +350,10 @@ fn validate_tool_call_batch(
         } => CopilotError::MalformedNativeCorrelation {
             kind: MalformedCorrelationKind::MissingOrEmptyCallId,
             logical_call_ids: vec![call.logical_call_id],
-            native_call_id: Some(scrub_error_label(native_call_id)),
+            native_call_id: Some(scrub_copilot_error_label(native_call_id)),
             detail: format!(
                 "host-owned tool_call `{}` assigned {} has invalid native id: {error}",
-                scrub_error_label(call.tool_name),
+                scrub_copilot_error_label(call.tool_name),
                 call.logical_call_id
             ),
         },
@@ -362,7 +361,7 @@ fn validate_tool_call_batch(
             native_call_id,
             logical_call_ids,
         } => {
-            let scrubbed = scrub_error_label(native_call_id);
+            let scrubbed = scrub_copilot_error_label(native_call_id);
             let detail = format!(
                 "duplicate native tool_call id `{scrubbed}` across {} host-owned tool calls ({logical_call_ids:?}); batch rejected fail-closed",
                 logical_call_ids.len()
