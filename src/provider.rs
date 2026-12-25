@@ -10,7 +10,6 @@ use std::{
     collections::BTreeMap,
     fmt,
     future::Future,
-    pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -25,10 +24,10 @@ use oms_contracts::{
     ProviderRequestPlan, ProviderTurnResult, SecretHandleId,
 };
 use oms_provider_support::{
-    ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ProjectionOutline,
-    ReplayPayloadStore, ResponseBody, RetryPolicy, RetryableHttpOutcome, TurnAckTracker,
-    classify_http_response, estimate_plan_tokens, execute_pre_delta_with_retry,
-    is_benign_empty_completion, is_retryable_sdk_error,
+    ImagePayloadResolver, PendingTurnCommit, PreDeltaAttemptOutcome, PreDeltaRetryError,
+    ProjectionOutline, ReplayPayloadStore, ResponseBody, RetryPolicy, RetrySleeper,
+    RetryableHttpOutcome, TokioRetrySleeper, TurnAckTracker, classify_http_response,
+    estimate_plan_tokens, is_benign_empty_completion, is_retryable_sdk_error, run_pre_delta_turn,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use oms_security_runtime::ScopedHttpCredentialBroker;
@@ -56,8 +55,19 @@ use crate::{
 /// at most one 401 session refresh, one Responses continuation fallback, and one surface switch.
 const MAX_PRE_DELTA_RECOVERY_HOPS: usize = 3;
 
-type RetrySleepFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
-type RetrySleepFn = Arc<dyn Fn(Duration) -> RetrySleepFuture + Send + Sync>;
+/// [`RetrySleeper`] that waits with a closure.
+struct SleepFn<F>(F);
+
+#[async_trait]
+impl<F, Fut> RetrySleeper for SleepFn<F>
+where
+    F: Fn(Duration) -> Fut + Send + Sync,
+    Fut: Future<Output = ()> + Send,
+{
+    async fn sleep(&self, duration: Duration) {
+        (self.0)(duration).await;
+    }
+}
 
 /// GitHub Copilot streaming provider implementing [`oms_sdk::Provider`] (OMS v2 Slot 1).
 ///
@@ -78,7 +88,7 @@ pub struct CopilotProvider {
     thinking_callback: Option<ThinkingCallback>,
     replay_store: Option<Arc<dyn ReplayPayloadStore>>,
     cancel_signal: CancelSignal,
-    retry_sleep: Option<RetrySleepFn>,
+    retry_sleeper: Arc<dyn RetrySleeper>,
     learned_integration_id: Mutex<Option<String>>,
     connection_epoch: AtomicU64,
     logical_call_ids: LogicalCallIdAllocator,
@@ -126,7 +136,7 @@ impl CopilotProvider {
             thinking_callback: None,
             replay_store: None,
             cancel_signal: CancelSignal::never(),
-            retry_sleep: None,
+            retry_sleeper: Arc::new(TokioRetrySleeper),
             learned_integration_id: Mutex::new(None),
             connection_epoch: AtomicU64::new(ConnectionEpoch::initial().as_u64()),
             logical_call_ids: LogicalCallIdAllocator::default(),
@@ -158,7 +168,7 @@ impl CopilotProvider {
             thinking_callback: None,
             replay_store: None,
             cancel_signal: CancelSignal::never(),
-            retry_sleep: None,
+            retry_sleeper: Arc::new(TokioRetrySleeper),
             learned_integration_id: Mutex::new(None),
             connection_epoch: AtomicU64::new(ConnectionEpoch::initial().as_u64()),
             logical_call_ids: LogicalCallIdAllocator::default(),
@@ -203,13 +213,13 @@ impl CopilotProvider {
     }
 
     /// Inject a custom async sleep function for retry backoff delays (defaults to
-    /// `tokio::time::sleep`).
+    /// [`TokioRetrySleeper`]).
     pub fn with_retry_sleep<F, Fut>(mut self, sleep: F) -> Self
     where
         F: Fn(Duration) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.retry_sleep = Some(Arc::new(move |delay| Box::pin(sleep(delay))));
+        self.retry_sleeper = Arc::new(SleepFn(sleep));
         self
     }
 
@@ -331,6 +341,8 @@ impl CopilotProvider {
     }
 
     /// Like [`Self::stream_turn_detailed`], applying [`ModelRequestOptions`].
+    ///
+    /// Closing the receiver of `event_tx` stops a running request at once.
     pub async fn stream_turn_detailed_with_options(
         &self,
         plan: ProviderRequestPlan,
@@ -348,26 +360,37 @@ impl CopilotProvider {
             session_refreshed_on_401: AtomicBool::new(false),
             identity_fallback_used: AtomicBool::new(false),
             active_integration_id: Mutex::new(self.learned_integration_id()),
-            ack_tracker: TurnAckTracker::new(),
+            selected: Mutex::new(None),
             event_tx: &event_tx,
         };
 
-        let staged = execute_pre_delta_with_retry(
+        run_pre_delta_turn(
             &policy,
             &self.cancel_signal,
             self.clock.as_ref(),
-            |delay| self.sleep_for_retry(delay),
-            |_attempt_num| self.run_single_attempt(&state),
+            self.retry_sleeper.as_ref(),
+            &event_tx,
+            |retry_err| match retry_err {
+                PreDeltaRetryError::Cancelled => CopilotError::Broker(SdkError::Cancelled(
+                    "Copilot turn cancelled during pre-delta retry".to_owned(),
+                )),
+                PreDeltaRetryError::Attempt(err) => err,
+            },
+            CopilotError::from,
+            |_attempt_num, ack_tracker| self.run_single_attempt(&state, ack_tracker),
         )
-        .await
-        .map_err(|retry_err| match retry_err {
-            PreDeltaRetryError::Cancelled => CopilotError::Broker(SdkError::Cancelled(
-                "Copilot turn cancelled during pre-delta retry".to_owned(),
-            )),
-            PreDeltaRetryError::Attempt(err) => err,
-        })?;
+        .await?;
 
-        staged.commit(&event_tx, self.replay_store.as_deref()).await
+        let selected = state
+            .selected
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ok_or_else(|| {
+                CopilotError::MalformedResponse("Copilot turn ended without a reply".to_owned())
+            })?;
+        selected
+            .commit(&event_tx, self.replay_store.as_deref())
+            .await
     }
 
     /// Execute a streaming Copilot turn returning the strongly typed [`CopilotError`].
@@ -440,10 +463,11 @@ impl CopilotProvider {
     async fn run_single_attempt(
         &self,
         state: &RetryAttemptState<'_>,
-    ) -> PreDeltaAttemptOutcome<StagedTurnOutcome, CopilotError> {
+        ack_tracker: TurnAckTracker,
+    ) -> PreDeltaAttemptOutcome<PendingTurnCommit, CopilotError> {
         let mut creds = match self.resolve_active_credentials(None).await {
             Ok(active) => active,
-            Err(err) => return classify_attempt_error(self.scrub_error(err), false),
+            Err(err) => return classify_request_error(self.scrub_error(err)),
         };
 
         let mut active_integration = state
@@ -466,7 +490,7 @@ impl CopilotProvider {
 
         let mut opened = match self.open_response(&encoded, &creds).await {
             Ok(outcome) => outcome,
-            Err(err) => return classify_attempt_error(self.scrub_error(err), false),
+            Err(err) => return classify_request_error(self.scrub_error(err)),
         };
 
         // Bounded pre-delta recovery loop covering every order of one-shot HTTP recoveries:
@@ -486,7 +510,7 @@ impl CopilotProvider {
                     .await
                 {
                     Ok(refreshed) => refreshed,
-                    Err(err) => return classify_attempt_error(self.scrub_error(err), false),
+                    Err(err) => return classify_request_error(self.scrub_error(err)),
                 };
             } else if encoded.strategy == RequestReplayStrategy::Continuation
                 && is_continuation_expired_http_error(rejection.status, &rejection.body)
@@ -523,7 +547,7 @@ impl CopilotProvider {
             };
             opened = match self.open_response(&encoded, &creds).await {
                 Ok(outcome) => outcome,
-                Err(err) => return classify_attempt_error(self.scrub_error(err), false),
+                Err(err) => return classify_request_error(self.scrub_error(err)),
             };
         }
 
@@ -589,9 +613,13 @@ impl CopilotProvider {
         };
         let thinking_callback = self.thinking_callback.as_ref();
 
+        // Once the response has started, a lost connection is final, because the server may still
+        // run and bill the first request.
         let is_sse = match response.is_sse().await {
             Ok(flag) => flag,
-            Err(sdk_err) => return classify_attempt_error(CopilotError::Broker(sdk_err), false),
+            Err(sdk_err) => {
+                return PreDeltaAttemptOutcome::FatalError(CopilotError::Broker(sdk_err));
+            }
         };
 
         let (staged, emitted_any_delta) = if is_sse {
@@ -599,41 +627,32 @@ impl CopilotProvider {
                 &parse_ctx,
                 &self.logical_call_ids,
                 state.event_tx,
-                state.ack_tracker.clone(),
+                ack_tracker,
                 thinking_callback,
             );
             let mut frames = response.into_frames();
             loop {
-                match frames.next_frame().await {
-                    Ok(Some(frame)) => match parser.push(&frame).await {
-                        Ok(true) => break,
-                        Ok(false) => {}
-                        Err(err) => {
-                            return classify_attempt_error(
-                                self.scrub_error(err),
-                                parser.emitted_any_delta(),
-                            );
-                        }
-                    },
-                    Ok(None) => break,
-                    Err(frame_err) => {
-                        return classify_attempt_error(
-                            self.scrub_error(CopilotError::from(frame_err)),
-                            parser.emitted_any_delta(),
-                        );
-                    }
+                let is_done = match frames.next_frame().await {
+                    Ok(Some(frame)) => parser.push(&frame).await,
+                    Ok(None) => Ok(true),
+                    Err(frame_err) => Err(CopilotError::from(frame_err)),
+                };
+                match is_done {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(err) => return PreDeltaAttemptOutcome::FatalError(self.scrub_error(err)),
                 }
             }
             let emitted = parser.emitted_any_delta();
             match parser.finish_staged() {
                 Ok(staged) => (staged, emitted),
-                Err(err) => return classify_attempt_error(self.scrub_error(err), emitted),
+                Err(err) => return PreDeltaAttemptOutcome::FatalError(self.scrub_error(err)),
             }
         } else {
             let body_bytes = match response.read_to_end().await {
                 Ok(bytes) => bytes,
                 Err(sdk_err) => {
-                    return classify_attempt_error(CopilotError::Broker(sdk_err), false);
+                    return PreDeltaAttemptOutcome::FatalError(CopilotError::Broker(sdk_err));
                 }
             };
             let (staged_res, emitted) = parse_copilot_body_staged(
@@ -641,31 +660,32 @@ impl CopilotProvider {
                 &parse_ctx,
                 &self.logical_call_ids,
                 state.event_tx,
-                state.ack_tracker.clone(),
+                ack_tracker,
                 thinking_callback,
             )
             .await;
             match staged_res {
                 Ok(staged) => (staged, emitted),
-                Err(err) => return classify_attempt_error(self.scrub_error(err), emitted),
+                Err(err) => return PreDeltaAttemptOutcome::FatalError(self.scrub_error(err)),
             }
         };
 
-        if is_benign_empty_completion(&staged.outcome.turn, emitted_any_delta) {
+        let is_empty = is_benign_empty_completion(&staged.outcome.turn, emitted_any_delta);
+        // No events here: `StagedTurnOutcome::commit` sends them after it has stored the replay
+        // payload that they refer to.
+        let commit = PendingTurnCommit::new(staged.outcome.turn.clone(), Vec::new());
+        *state
+            .selected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(staged);
+
+        if is_empty {
             PreDeltaAttemptOutcome::EmptyCompletion {
-                result: staged,
+                result: commit,
                 emitted_any_delta,
             }
         } else {
-            PreDeltaAttemptOutcome::Completed(staged)
-        }
-    }
-
-    fn sleep_for_retry(&self, delay: Duration) -> RetrySleepFuture {
-        if let Some(ref custom_sleep) = self.retry_sleep {
-            custom_sleep(delay)
-        } else {
-            Box::pin(tokio::time::sleep(delay))
+            PreDeltaAttemptOutcome::Completed(commit)
         }
     }
 
@@ -772,26 +792,31 @@ struct RetryAttemptState<'a> {
     session_refreshed_on_401: AtomicBool,
     identity_fallback_used: AtomicBool,
     active_integration_id: Mutex<Option<String>>,
-    ack_tracker: TurnAckTracker,
+    /// Whole outcome of the last completed attempt, because [`run_pre_delta_turn`] returns only the
+    /// canonical turn.
+    selected: Mutex<Option<StagedTurnOutcome>>,
     event_tx: &'a mpsc::Sender<ProviderEvent>,
 }
 
-fn classify_attempt_error(
+/// Classify an error from before the start of the response. Only then can the request be repeated.
+fn classify_request_error(
     error: CopilotError,
-    emitted_any_delta: bool,
-) -> PreDeltaAttemptOutcome<StagedTurnOutcome, CopilotError> {
-    let retryable = match &error {
-        CopilotError::Broker(sdk_err) => is_retryable_sdk_error(sdk_err),
-        _ => false,
+) -> PreDeltaAttemptOutcome<PendingTurnCommit, CopilotError> {
+    let CopilotError::Broker(sdk_err) = &error else {
+        return PreDeltaAttemptOutcome::FatalError(error);
     };
-    if retryable {
-        PreDeltaAttemptOutcome::RetryableError {
-            error,
-            emitted_any_delta,
-            retry_after: None,
-        }
-    } else {
-        PreDeltaAttemptOutcome::FatalError(error)
+    if !is_retryable_sdk_error(sdk_err) {
+        return PreDeltaAttemptOutcome::FatalError(error);
+    }
+
+    let retry_after = match sdk_err {
+        SdkError::ProviderRejected { retry_after, .. } => *retry_after,
+        _ => None,
+    };
+    PreDeltaAttemptOutcome::RetryableError {
+        error,
+        emitted_any_delta: false,
+        retry_after,
     }
 }
 

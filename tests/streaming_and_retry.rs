@@ -1804,10 +1804,12 @@ async fn provider_stream_turn_maps_rate_limit_context_overflow_in_stream_and_tok
         "expected 400 context_overflow ProviderRejected, got {err_resp_overflow:?}"
     );
 
-    // 5. TokenExchangeFailed maps HTTP error statuses to ProviderRejected and non-HTTP parse failures to Internal.
+    // 5. A refused token exchange maps to ProviderRejected with its retry metadata.
     let exchange_503 = SdkError::from(CopilotError::TokenExchangeFailed {
-        status: Some(503),
+        status: 503,
         message: "service unavailable".to_owned(),
+        retryable: true,
+        retry_after: None,
     });
     assert!(matches!(
         exchange_503,
@@ -1819,11 +1821,6 @@ async fn provider_stream_turn_maps_rate_limit_context_overflow_in_stream_and_tok
             ..
         }
     ));
-    let exchange_malformed = SdkError::from(CopilotError::TokenExchangeFailed {
-        status: None,
-        message: "missing token field".to_owned(),
-    });
-    assert!(matches!(exchange_malformed, SdkError::Internal(_)));
 
     server.await.expect("server done");
 }
@@ -1840,23 +1837,30 @@ async fn silent_server_timeout_never_retries_and_delivers_early_request_acknowle
     let server_release = Arc::clone(&release);
 
     let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.expect("accept silent server");
-        let _ = read_request(&mut stream).await;
-        server_attempts.fetch_add(1, Ordering::AcqRel);
-        // Acknowledge with 200 + `response.created`, then stay silent past `timeout_ms`.
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-            )
-            .await
-            .expect("write headers");
-        let created = b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_silent_1\"}}\n\n";
-        let chunk_hdr = format!("{:x}\r\n", created.len());
-        stream.write_all(chunk_hdr.as_bytes()).await.expect("len");
-        stream.write_all(created).await.expect("created");
-        stream.write_all(b"\r\n").await.expect("crlf");
-        stream.flush().await.expect("flush");
-        server_release.notified().await;
+        let mut silent_streams = Vec::new();
+        loop {
+            // Keep accepting, so that a repeated request is counted and does not only time out.
+            let (mut stream, _) = tokio::select! {
+                accepted = listener.accept() => accepted.expect("accept silent server"),
+                () = server_release.notified() => break,
+            };
+            let _ = read_request(&mut stream).await;
+            server_attempts.fetch_add(1, Ordering::AcqRel);
+            // Acknowledge with 200 + `response.created`, then stay silent past `timeout_ms`.
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write headers");
+            let created = b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_silent_1\"}}\n\n";
+            let chunk_hdr = format!("{:x}\r\n", created.len());
+            stream.write_all(chunk_hdr.as_bytes()).await.expect("len");
+            stream.write_all(created).await.expect("created");
+            stream.write_all(b"\r\n").await.expect("crlf");
+            stream.flush().await.expect("flush");
+            silent_streams.push(stream);
+        }
     });
 
     let fence = LiveEpochFence::initial();
@@ -1884,7 +1888,7 @@ async fn silent_server_timeout_never_retries_and_delivers_early_request_acknowle
     let config = CopilotConfig::new(CopilotHost::Public, "gpt-5.4", affinity, handle)
         .with_dialect(CopilotApiDialect::Responses)
         .with_api_base_url_override(&base_url)
-        .with_timeout_ms(200);
+        .with_timeout_ms(1_000);
     let broker_clone = Arc::clone(&broker);
     let broker_trait: Arc<dyn HttpCredentialBroker> = broker_clone;
     let provider = CopilotProvider::new(config, broker_trait)
@@ -1900,8 +1904,24 @@ async fn silent_server_timeout_never_retries_and_delivers_early_request_acknowle
         .with_retry_sleep(|_| async {});
 
     let (tx, mut rx) = mpsc::channel(16);
-    let err = provider
-        .stream_turn(sample_plan("Think silently"), tx)
+    let mut turn = provider.stream_turn(sample_plan("Think silently"), tx);
+    let first_event = tokio::select! {
+        biased;
+        event = rx.recv() => event,
+        result = &mut turn => panic!("the turn ended before the acknowledgement: {result:?}"),
+    };
+    assert!(
+        matches!(
+            &first_event,
+            Some(ProviderEvent::RequestAcknowledged {
+                response_id: Some(id),
+                ..
+            }) if id == "resp_silent_1"
+        ),
+        "RequestAcknowledged from response.created must be forwarded immediately, got {first_event:?}"
+    );
+
+    let err = turn
         .await
         .expect_err("silent server must time out without retrying");
     release.notify_one();
@@ -1914,23 +1934,6 @@ async fn silent_server_timeout_never_retries_and_delivers_early_request_acknowle
         attempts.load(Ordering::Acquire),
         1,
         "timed-out request must never be retried"
-    );
-
-    let mut saw_ack = false;
-    while let Some(ev) = rx.recv().await {
-        if matches!(
-            ev,
-            ProviderEvent::RequestAcknowledged {
-                response_id: Some(ref id),
-                ..
-            } if id == "resp_silent_1"
-        ) {
-            saw_ack = true;
-        }
-    }
-    assert!(
-        saw_ack,
-        "RequestAcknowledged from response.created must be forwarded immediately even when the attempt fails pre-delta"
     );
 
     server.await.expect("server done");

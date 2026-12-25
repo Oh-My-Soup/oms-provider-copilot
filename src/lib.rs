@@ -19,7 +19,7 @@
 //!   `/chat/completions` and `/responses` with RFC-0001 B4 native call-ID correlation and refusal
 //!   isolation.
 //! - **Wave 0 Parity**: Pre-delta transient HTTP and empty-completion retry via
-//!   `oms_provider_support::execute_pre_delta_with_retry`, fail-closed multimodal `ImageRef`
+//!   `oms_provider_support::run_pre_delta_turn`, size-limited multimodal `ImageRef`
 //!   encoding, and [`oms_sdk::Provider::stream_turn_with_options`] (`ModelRequestOptions`).
 
 #![forbid(unsafe_code)]
@@ -49,6 +49,7 @@ pub use config::{
     SystemClock,
 };
 pub use encode::{
+    COPILOT_MAX_IMAGE_BYTES, COPILOT_MAX_REQUEST_IMAGE_BASE64_BYTES, COPILOT_MAX_REQUEST_IMAGES,
     ContributionResolver, EncodeOptions, EncodedCopilotRequest, EncodedImageBlock, FallbackReason,
     ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
     InMemoryContributionResolver, InMemoryImagePayloadResolver, RequestReplayStrategy,

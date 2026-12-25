@@ -66,11 +66,14 @@ pub enum CopilotError {
     #[error("invalid GitHub Copilot provider config: {0}")]
     InvalidConfig(String),
 
-    /// Short-lived Copilot session token exchange (`copilot_internal/v2/token`) failed.
-    #[error("Copilot session token exchange failed{}: {message}", format_opt_status(*.status))]
+    /// GitHub refused to exchange the login for a short-lived Copilot session token
+    /// (`copilot_internal/v2/token`), or to describe its account.
+    #[error("Copilot session token exchange failed (HTTP {status}): {message}")]
     TokenExchangeFailed {
-        status: Option<u16>,
+        status: u16,
         message: String,
+        retryable: bool,
+        retry_after: Option<Duration>,
     },
 
     /// Underlying `oms-auth` credential store or OAuth error (sanitized, non-secret).
@@ -223,12 +226,14 @@ impl From<CopilotError> for SdkError {
                 }
             }
             CopilotError::TokenExchangeFailed {
-                status: Some(status),
+                status,
+                retryable,
+                retry_after,
                 ..
             } => Self::ProviderRejected {
                 status,
-                retryable: is_retryable_http_status(status),
-                retry_after: None,
+                retryable,
+                retry_after,
                 context_overflow: false,
                 message: err.to_string(),
             },
@@ -251,7 +256,6 @@ impl From<CopilotError> for SdkError {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }
             CopilotError::MalformedNativeCorrelation { .. }
-            | CopilotError::TokenExchangeFailed { status: None, .. }
             | CopilotError::Auth(_)
             | CopilotError::IdOverflow(_)
             | CopilotError::MalformedResponse(_)
@@ -270,6 +274,10 @@ fn is_copilot_context_overflow(code: Option<&str>, message: &str) -> bool {
     if code_matches {
         return true;
     }
+    // A throttled request is worth a retry, also when its message is about a token limit.
+    if copilot_provider_error_status_and_retryable(code).0 == 429 {
+        return false;
+    }
     let lower = message.to_ascii_lowercase();
     lower.contains("model_max_prompt_tokens_exceeded")
         || lower.contains("context_length_exceeded")
@@ -281,7 +289,7 @@ fn copilot_provider_error_status_and_retryable(code: Option<&str>) -> (u16, bool
     let Some(raw) = code.map(str::trim).filter(|text| !text.is_empty()) else {
         return (500, false);
     };
-    if let Ok(status) = raw.parse::<u16>() {
+    if let Ok(status @ 400..=599) = raw.parse::<u16>() {
         return (status, is_retryable_http_status(status));
     }
     match raw.to_ascii_lowercase().as_str() {
@@ -306,13 +314,6 @@ fn copilot_provider_error_status_and_retryable(code: Option<&str>) -> (u16, bool
             (503, true)
         }
         _ => (500, false),
-    }
-}
-
-fn format_opt_status(status: Option<u16>) -> String {
-    match status {
-        Some(code) => format!(" (HTTP {code})"),
-        None => String::new(),
     }
 }
 
@@ -395,12 +396,17 @@ pub(crate) fn scrub_error_with_broker(
                 .map(|raw| scrub_copilot_error_label(&broker.scrub_diagnostic(&raw))),
             detail: scrub_copilot_error_text(&broker.scrub_diagnostic(&detail)),
         },
-        CopilotError::TokenExchangeFailed { status, message } => {
-            CopilotError::TokenExchangeFailed {
-                status,
-                message: scrub_copilot_error_text(&broker.scrub_diagnostic(&message)),
-            }
-        }
+        CopilotError::TokenExchangeFailed {
+            status,
+            message,
+            retryable,
+            retry_after,
+        } => CopilotError::TokenExchangeFailed {
+            status,
+            message: scrub_copilot_error_text(&broker.scrub_diagnostic(&message)),
+            retryable,
+            retry_after,
+        },
         CopilotError::Auth(msg) => {
             CopilotError::Auth(scrub_copilot_error_text(&broker.scrub_diagnostic(&msg)))
         }

@@ -11,11 +11,15 @@ pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 
 mod chat;
 mod continuation;
+mod images;
 mod request;
 mod responses;
 mod tool_results;
 
 pub use chat::encode_chat_tool_descriptor;
+pub use images::{
+    COPILOT_MAX_IMAGE_BYTES, COPILOT_MAX_REQUEST_IMAGE_BASE64_BYTES, COPILOT_MAX_REQUEST_IMAGES,
+};
 pub use request::{
     EncodeOptions, EncodedCopilotRequest, FallbackReason, RequestReplayStrategy,
     compute_projection_digest, effective_model, encode_copilot_request,
