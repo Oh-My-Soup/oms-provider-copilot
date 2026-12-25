@@ -2,31 +2,34 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use oms_provider_support::{PreDeltaAttemptOutcome, is_retryable_sdk_error};
+use oms_provider_support::{PendingTurnCommit, PreDeltaAttemptOutcome, is_retryable_sdk_error};
+use oms_sdk::SdkError;
 use oms_security_runtime::ScopedHttpCredentialBroker;
 
 use crate::{
     error::{CopilotError, ERROR_FORMAT, scrub_error_with_broker},
     headers::{COPILOT_CHAT_INTEGRATION_ID, COPILOT_CLI_INTEGRATION_ID},
-    parse::StagedTurnOutcome,
 };
 
-pub(super) fn classify_attempt_error(
+/// Classify an error from before the start of the response. Only then can the request be repeated.
+pub(super) fn classify_request_error(
     error: CopilotError,
-    emitted_any_delta: bool,
-) -> PreDeltaAttemptOutcome<StagedTurnOutcome, CopilotError> {
-    let retryable = match &error {
-        CopilotError::Broker(sdk_err) => is_retryable_sdk_error(sdk_err),
-        _ => false,
+) -> PreDeltaAttemptOutcome<PendingTurnCommit, CopilotError> {
+    let CopilotError::Broker(sdk_err) = &error else {
+        return PreDeltaAttemptOutcome::FatalError(error);
     };
-    if retryable {
-        PreDeltaAttemptOutcome::RetryableError {
-            error,
-            emitted_any_delta,
-            retry_after: None,
-        }
-    } else {
-        PreDeltaAttemptOutcome::FatalError(error)
+    if !is_retryable_sdk_error(sdk_err) {
+        return PreDeltaAttemptOutcome::FatalError(error);
+    }
+
+    let retry_after = match sdk_err {
+        SdkError::ProviderRejected { retry_after, .. } => *retry_after,
+        _ => None,
+    };
+    PreDeltaAttemptOutcome::RetryableError {
+        error,
+        emitted_any_delta: false,
+        retry_after,
     }
 }
 

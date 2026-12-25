@@ -33,8 +33,10 @@ use oms_auth::{
     start_device_authorization,
 };
 use oms_contracts::{
-    CredentialScope, HttpBrokerRequest, ProviderAccountAffinity, RedirectPolicy, SecretHandleId,
+    CredentialScope, HttpBrokerRequest, HttpBrokerResponse, ProviderAccountAffinity,
+    RedirectPolicy, SecretHandleId,
 };
+use oms_provider_support::{RetryableHttpOutcome, classify_http_response};
 use oms_sdk::{Clock, EpochProvider as _, HttpCredentialBroker as _, SystemClock};
 use oms_security_runtime::{
     BrokerSecretEntry, DEFAULT_CREDENTIAL_HEADER, ScopedHttpCredentialBroker, canonical_origin,
@@ -605,10 +607,8 @@ impl CopilotSessionManager {
         drop(exchange_guard);
 
         if !(200..300).contains(&response.status) {
-            return Err(CopilotError::TokenExchangeFailed {
-                status: Some(response.status),
-                message: format!("Copilot account probe returned HTTP {}", response.status),
-            });
+            let message = format!("Copilot account probe returned HTTP {}", response.status);
+            return Err(self.token_exchange_error(&response, message));
         }
 
         let payload: Value = serde_json::from_slice(&response.body).map_err(|_| {
@@ -656,9 +656,9 @@ impl CopilotSessionManager {
         let first_attempt = self.execute_token_exchange_once().await;
         let exchange_result = match first_attempt {
             Ok(outcome) => outcome,
-            Err(CopilotError::TokenExchangeFailed {
-                status: Some(401), ..
-            }) if self.oauth_refresher.is_some() => {
+            Err(CopilotError::TokenExchangeFailed { status: 401, .. })
+                if self.oauth_refresher.is_some() =>
+            {
                 if let Some(ref refresher) = self.oauth_refresher {
                     let _ = refresher
                         .force_refresh_token(self.credential_id, None)
@@ -784,10 +784,8 @@ impl CopilotSessionManager {
                 .broker
                 .scrub_diagnostic(&String::from_utf8_lossy(&response.body));
             drop(exchange_guard);
-            return Err(CopilotError::TokenExchangeFailed {
-                status: Some(response.status),
-                message: crate::error::scrub_copilot_error_text(&scrubbed_body),
-            });
+            let message = crate::error::scrub_copilot_error_text(&scrubbed_body);
+            return Err(self.token_exchange_error(&response, message));
         }
         // Always revoke the temporary GitHub OAuth handle immediately after the exchange call.
         drop(exchange_guard);
@@ -800,6 +798,24 @@ impl CopilotSessionManager {
             now_ms,
             self.refresh_skew_ms,
         )
+    }
+
+    /// Error for a `response` with an error status, with what its headers say about a retry.
+    fn token_exchange_error(&self, response: &HttpBrokerResponse, message: String) -> CopilotError {
+        let now_unix_ms = self.clock.now_unix_ms();
+        let (retryable, retry_after) =
+            match classify_http_response(response.status, &response.headers, now_unix_ms) {
+                RetryableHttpOutcome::Retryable { retry_after, .. } => (true, retry_after),
+                RetryableHttpOutcome::NonRetryable { .. } | RetryableHttpOutcome::Success => {
+                    (false, None)
+                }
+            };
+        CopilotError::TokenExchangeFailed {
+            status: response.status,
+            message,
+            retryable,
+            retry_after,
+        }
     }
 
     fn register_temporary_exchange_handle(
