@@ -23,6 +23,7 @@ use oms_provider_copilot::{
     infer_copilot_initiator, parse_initiator_header_override,
 };
 use oms_provider_support::{MAX_INLINE_IMAGE_BYTES, encode_base64};
+use oms_sdk::SdkError;
 
 fn make_plan(messages: Vec<CanonicalMessage>) -> ProviderRequestPlan {
     ProviderRequestPlan {
@@ -325,7 +326,7 @@ fn multimodal_image_ref_encodes_for_chat_and_responses_and_sets_vision_header() 
     let expected_data_uri = format!("data:image/png;base64,{}", encode_base64(&png_bytes));
 
     let mut resolver = InMemoryImagePayloadResolver::new();
-    resolver.insert(blob_ref.clone(), png_bytes);
+    resolver.insert(blob_ref.clone(), png_bytes.clone());
 
     let plan = make_plan(vec![msg(
         1,
@@ -454,6 +455,33 @@ fn multimodal_image_ref_encodes_for_chat_and_responses_and_sets_vision_header() 
         Err(CopilotError::ImageEncode(
             ImageEncodeError::PayloadTooLarge { .. }
         ))
+    ));
+
+    // 5. Non-content-addressed BlobRef fails closed and maps to SdkError::InvalidArgument.
+    let opaque_ref = BlobRef::new("blob:opaque-image").expect("valid opaque blob ref");
+    let mut opaque_resolver = InMemoryImagePayloadResolver::new();
+    opaque_resolver.insert(opaque_ref.clone(), png_bytes);
+    let opaque_plan = make_plan(vec![msg(
+        1,
+        MessageRole::User,
+        vec![ContentBlock::ImageRef {
+            blob_ref: opaque_ref,
+            media_type: "image/png".to_owned(),
+        }],
+    )]);
+    let opaque_err = encode_copilot_request_with_options(
+        &chat_cfg,
+        &opaque_plan,
+        &EncodeOptions::new(1_000).with_image_resolver(&opaque_resolver),
+    )
+    .expect_err("non-sha256 image ref must fail closed");
+    assert!(matches!(
+        opaque_err,
+        CopilotError::ImageEncode(ImageEncodeError::NotContentAddressed { .. })
+    ));
+    assert!(matches!(
+        SdkError::from(opaque_err),
+        SdkError::InvalidArgument(_)
     ));
 }
 

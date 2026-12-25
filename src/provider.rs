@@ -21,8 +21,8 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions,
-    ProjectionConstraints, ProviderAccountAffinity, ProviderEvent, ProviderRequestPlan,
-    ProviderTurnResult, SecretHandleId,
+    ProjectionConstraints, ProviderAccountAffinity, ProviderEvent, ProviderRequestEnvelope,
+    ProviderRequestPlan, ProviderTurnResult, SecretHandleId,
 };
 use oms_provider_support::{
     ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ProjectionOutline,
@@ -551,12 +551,8 @@ impl CopilotProvider {
             }
             Err(rejection) => {
                 let now_unix_ms = self.clock.now_unix_ms();
-                let outcome = classify_http_response(
-                    rejection.status,
-                    &rejection.headers,
-                    now_unix_ms,
-                    &state.policy,
-                );
+                let outcome =
+                    classify_http_response(rejection.status, &rejection.headers, now_unix_ms);
                 let broker = self.diagnostic_broker();
                 return match outcome {
                     RetryableHttpOutcome::Retryable { retry_after, .. } => {
@@ -764,11 +760,11 @@ impl Provider for CopilotProvider {
 
     async fn stream_turn_with_options(
         &self,
-        plan: ProviderRequestPlan,
-        options: ModelRequestOptions,
+        envelope: ProviderRequestEnvelope,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
-        self.stream_turn_typed_with_options(plan, options, event_tx)
+        envelope.validate()?;
+        self.stream_turn_typed_with_options(envelope.plan, envelope.options, event_tx)
             .await
             .map_err(SdkError::from)
     }

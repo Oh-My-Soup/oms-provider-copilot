@@ -539,7 +539,7 @@ async fn pre_delta_429_and_503_retry_with_retry_after_and_succeed_cleanly() {
 
     let (tx, mut rx) = mpsc::channel(32);
     let result = provider
-        .stream_turn_with_options(sample_plan("Retry test"), options, tx)
+        .stream_turn_with_options(sample_plan("Retry test").with_options(options), tx)
         .await
         .expect("retries recover from 429 and 503");
 
