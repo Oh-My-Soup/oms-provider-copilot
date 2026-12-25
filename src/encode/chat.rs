@@ -14,7 +14,7 @@ use oms_provider_support::{
 use serde_json::{Map, Value, json};
 
 use super::{
-    request::{effective_model, encode_image_ref, wire_service_tier},
+    request::{effective_model, encode_image_ref, image_placeholder_text, wire_service_tier},
     tool_results::order_native_tool_results,
 };
 use crate::{
@@ -41,7 +41,7 @@ pub(super) fn encode_chat_completions_body(
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     image_resolver: Option<&dyn ImagePayloadResolver>,
     model_options: Option<&ModelRequestOptions>,
-) -> Result<Value, CopilotError> {
+) -> Result<(Value, bool), CopilotError> {
     let mut wire_messages: Vec<Value> = Vec::new();
 
     if let Some(instr) = join_instructions(
@@ -62,7 +62,7 @@ pub(super) fn encode_chat_completions_body(
         .split_at_checked(turn_local_position(&plan.messages))
         .unwrap_or((&plan.messages, &[]));
     let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
-    encode_chat_message_slice(
+    let earlier_has_images = encode_chat_message_slice(
         earlier,
         config.strip_thinking_history,
         call_id_by_logical,
@@ -71,7 +71,7 @@ pub(super) fn encode_chat_completions_body(
         &mut wire_messages,
     )?;
     wire_messages.extend(contributions.turn_local.iter().map(user_message));
-    encode_chat_message_slice(
+    let current_has_images = encode_chat_message_slice(
         current,
         config.strip_thinking_history,
         call_id_by_logical,
@@ -79,6 +79,7 @@ pub(super) fn encode_chat_completions_body(
         &mut expected_call_order,
         &mut wire_messages,
     )?;
+    let encoded_any_image = earlier_has_images || current_has_images;
 
     let mut body = Map::new();
     body.insert(
@@ -105,6 +106,12 @@ pub(super) fn encode_chat_completions_body(
     }
 
     if let Some(sampling) = sampling {
+        if sampling.top_k().is_some() {
+            return Err(CopilotError::InvalidConfig(
+                "Copilot Chat Completions API does not support `top_k` sampling parameter"
+                    .to_owned(),
+            ));
+        }
         if let Some(temperature) = sampling.temperature() {
             body.insert("temperature".to_owned(), json!(temperature));
         }
@@ -133,7 +140,7 @@ pub(super) fn encode_chat_completions_body(
         body.insert("tools".to_owned(), Value::Array(encoded_tools));
     }
 
-    Ok(Value::Object(body))
+    Ok((Value::Object(body), encoded_any_image))
 }
 
 enum ChatContentPart {
@@ -148,7 +155,8 @@ fn encode_chat_message_slice(
     image_resolver: Option<&dyn ImagePayloadResolver>,
     expected_call_order: &mut Vec<(LogicalCallId, Option<ProviderCallId>)>,
     out_messages: &mut Vec<Value>,
-) -> Result<(), CopilotError> {
+) -> Result<bool, CopilotError> {
+    let mut encoded_any_image = false;
     let mut idx: usize = 0;
 
     while let Some(msg) = messages.get(idx) {
@@ -176,11 +184,19 @@ fn encode_chat_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            let encoded = encode_image_ref(blob_ref, media_type, image_resolver)?;
-                            parts.push(ChatContentPart::Image(
-                                encoded.to_openai_chat_image_url_block(),
-                            ));
-                            has_images = true;
+                            if let Some(encoded) =
+                                encode_image_ref(blob_ref, media_type, image_resolver)?
+                            {
+                                parts.push(ChatContentPart::Image(
+                                    encoded.to_openai_chat_image_url_block(),
+                                ));
+                                has_images = true;
+                                encoded_any_image = true;
+                            } else {
+                                parts.push(ChatContentPart::Text(image_placeholder_text(
+                                    blob_ref, media_type,
+                                )));
+                            }
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -361,7 +377,7 @@ fn encode_chat_message_slice(
         }
     }
 
-    Ok(())
+    Ok(encoded_any_image)
 }
 
 fn emit_ordered_chat_tool_results(

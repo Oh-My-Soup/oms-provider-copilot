@@ -1,12 +1,8 @@
-//! HTTP rejection classification, retryability, and atomic counter helpers for [`super::CopilotProvider`].
+//! HTTP rejection classification and retryability helpers for [`super::CopilotProvider`].
 
-use std::{
-    collections::BTreeMap,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
-};
+use std::{collections::BTreeMap, time::Duration};
 
-use oms_provider_support::PreDeltaAttemptOutcome;
-use oms_sdk::SdkError;
+use oms_provider_support::{PreDeltaAttemptOutcome, is_retryable_sdk_error};
 use oms_security_runtime::ScopedHttpCredentialBroker;
 
 use crate::{
@@ -19,7 +15,11 @@ pub(super) fn classify_attempt_error(
     error: CopilotError,
     emitted_any_delta: bool,
 ) -> PreDeltaAttemptOutcome<StagedTurnOutcome, CopilotError> {
-    if is_retryable_transport_error(&error) {
+    let retryable = match &error {
+        CopilotError::Broker(sdk_err) => is_retryable_sdk_error(sdk_err),
+        _ => false,
+    };
+    if retryable {
         PreDeltaAttemptOutcome::RetryableError {
             error,
             emitted_any_delta,
@@ -28,13 +28,6 @@ pub(super) fn classify_attempt_error(
     } else {
         PreDeltaAttemptOutcome::FatalError(error)
     }
-}
-
-const fn is_retryable_transport_error(error: &CopilotError) -> bool {
-    matches!(
-        error,
-        CopilotError::Broker(SdkError::TimedOut(_) | SdkError::ConnectionLost(_))
-    )
 }
 
 pub(super) fn alternate_integration_id(current: &str) -> Option<&'static str> {
@@ -47,30 +40,6 @@ pub(super) fn alternate_integration_id(current: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn saturating_add_u64(counter: &AtomicU64, delta: u64) {
-    let mut current = counter.load(Ordering::Acquire);
-    while let Err(observed) = counter.compare_exchange_weak(
-        current,
-        current.saturating_add(delta),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        current = observed;
-    }
-}
-
-pub(super) fn saturating_inc_u32(counter: &AtomicU32) {
-    let mut current = counter.load(Ordering::Acquire);
-    while let Err(observed) = counter.compare_exchange_weak(
-        current,
-        current.saturating_add(1),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        current = observed;
-    }
-}
-
 pub(super) struct HttpRejection {
     pub(super) status: u16,
     pub(super) headers: BTreeMap<String, String>,
@@ -78,7 +47,12 @@ pub(super) struct HttpRejection {
 }
 
 impl HttpRejection {
-    pub(super) fn into_error(self, broker: Option<&ScopedHttpCredentialBroker>) -> CopilotError {
+    pub(super) fn into_error(
+        self,
+        broker: Option<&ScopedHttpCredentialBroker>,
+        retryable: bool,
+        retry_after: Option<Duration>,
+    ) -> CopilotError {
         let scrubbed_body;
         let raw_bytes = if let Some(broker) = broker {
             scrubbed_body = broker.scrub_diagnostic(&String::from_utf8_lossy(&self.body));
@@ -91,6 +65,8 @@ impl HttpRejection {
             status: self.status,
             provider_code,
             body_excerpt,
+            retryable,
+            retry_after,
         };
         if let Some(broker) = broker {
             scrub_error_with_broker(error, broker)

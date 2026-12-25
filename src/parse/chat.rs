@@ -1,13 +1,13 @@
 //! Chat Completions (`/chat/completions`) wire parser for GitHub Copilot.
 
 use oms_contracts::ProviderEvent;
-use oms_provider_support::{SseFrame, ThinkingCallback, parse_chat_token_usage};
+use oms_provider_support::{EventGate, SseFrame, ThinkingCallback, parse_chat_token_usage};
 use serde_json::Value;
 
 use super::{
     ParseContext,
     stream::{
-        AttemptEventSink, CopilotStreamAccumulator, PendingToolCall, ReplyEnd, emit_thinking_delta,
+        CopilotStreamAccumulator, PendingToolCall, ReplyEnd, emit_thinking_delta,
         ensure_acknowledged, wire_index,
     },
 };
@@ -21,7 +21,7 @@ pub(super) async fn process_chat_sse_frame(
     acc: &mut CopilotStreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut AttemptEventSink<'_>,
+    gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<bool, CopilotError> {
     let trimmed = frame.data.trim();
@@ -47,7 +47,7 @@ pub(super) async fn process_chat_sse_frame(
         return Err(CopilotError::ProviderError { code, message });
     }
 
-    ingest_chat_chunk(&payload, acc, ctx, id_alloc, sink, thinking_cb).await?;
+    ingest_chat_chunk(&payload, acc, ctx, id_alloc, gate, thinking_cb).await?;
     Ok(false)
 }
 
@@ -56,7 +56,7 @@ pub(super) async fn ingest_chat_chunk(
     acc: &mut CopilotStreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut AttemptEventSink<'_>,
+    gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<(), CopilotError> {
     if acc.response_id.is_none() {
@@ -68,7 +68,7 @@ pub(super) async fn ingest_chat_chunk(
             acc.response_id = Some(id.to_owned());
         }
     }
-    ensure_acknowledged(acc, ctx, sink).await?;
+    ensure_acknowledged(acc, ctx, gate).await?;
 
     if let Some(usage) = payload.get("usage").and_then(parse_chat_token_usage) {
         acc.usage = Some(usage);
@@ -85,7 +85,7 @@ pub(super) async fn ingest_chat_chunk(
                 acc.finish_reason_raw = Some(finish_reason.to_owned());
             }
             if let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) {
-                ingest_chat_delta(acc, delta, id_alloc, sink, thinking_cb).await?;
+                ingest_chat_delta(acc, delta, id_alloc, gate, thinking_cb).await?;
             }
         }
     }
@@ -97,7 +97,7 @@ async fn ingest_chat_delta(
     acc: &mut CopilotStreamAccumulator,
     obj: &Value,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut AttemptEventSink<'_>,
+    gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<(), CopilotError> {
     if let Some(refusal) = obj.get("refusal").and_then(Value::as_str) {
@@ -154,14 +154,14 @@ async fn ingest_chat_delta(
         });
 
     if let Some(delta_text) = reasoning_delta {
-        emit_thinking_delta(acc, delta_text, sink, thinking_cb).await?;
+        emit_thinking_delta(acc, delta_text, gate, thinking_cb).await?;
     }
 
     // 2. Visible `delta.content` (string or typed content-part array).
     if let Some(content_str) = obj.get("content").and_then(Value::as_str) {
         if !content_str.is_empty() {
             acc.text_buf.push_str(content_str);
-            sink.emit_delta(ProviderEvent::TextDelta {
+            gate.send(ProviderEvent::TextDelta {
                 delta: content_str.to_owned(),
             })
             .await?;
@@ -177,7 +177,7 @@ async fn ingest_chat_delta(
                         .and_then(Value::as_str)
                         .filter(|value| !value.is_empty())
                     {
-                        emit_thinking_delta(acc, text, sink, thinking_cb).await?;
+                        emit_thinking_delta(acc, text, gate, thinking_cb).await?;
                     }
                 }
                 "refusal" => {}
@@ -185,7 +185,7 @@ async fn ingest_chat_delta(
                     if let Some(text) = part.get("text").and_then(Value::as_str) {
                         if !text.is_empty() {
                             acc.text_buf.push_str(text);
-                            sink.emit_delta(ProviderEvent::TextDelta {
+                            gate.send(ProviderEvent::TextDelta {
                                 delta: text.to_owned(),
                             })
                             .await?;
@@ -279,7 +279,7 @@ async fn ingest_chat_delta(
             };
 
             if !fn_args_delta.is_empty() {
-                sink.emit_delta(ProviderEvent::ToolCallArgumentsDelta {
+                gate.send(ProviderEvent::ToolCallArgumentsDelta {
                     logical_call_id: logical_id,
                     delta_json: fn_args_delta.to_owned(),
                 })

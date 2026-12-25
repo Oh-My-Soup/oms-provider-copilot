@@ -9,7 +9,7 @@ use oms_contracts::{
 use oms_provider_support::{
     EncodedImageBlock, ImageEncodeError, ImagePayloadResolver, full_history_call_ids,
     native_call_ids, resolve_and_encode_image_ref, resolve_request_contributions,
-    validate_image_media_type,
+    scrub_error_label,
 };
 use oms_sdk::ContributionResolver;
 use serde_json::{Value, json};
@@ -117,27 +117,46 @@ impl<'a> EncodeOptions<'a> {
     }
 }
 
-/// Validate and resolve a canonical [`oms_contracts::ContentBlock::ImageRef`] fail-closed.
+/// Format an explicit text placeholder when an inline image cannot be encoded.
+pub(super) fn image_placeholder_text(blob_ref: &BlobRef, media_type: &str) -> String {
+    format!("[image_ref: {} {blob_ref}]", scrub_error_label(media_type))
+}
+
+/// Validate and resolve a canonical [`oms_contracts::ContentBlock::ImageRef`] into an inline
+/// image wire block, degrading missing payloads, unsupported media types, empty payloads, and
+/// oversized payloads (>20 MiB) to `Ok(None)` so encoders emit an explicit text placeholder
+/// instead of wedging subsequent turns of the session.
 ///
-/// Validates `media_type` against the strict raster MIME allowlist before checking resolver
-/// availability so disallowed media types always fail with
-/// [`ImageEncodeError::UnsupportedMediaType`].
+/// Integrity failures ([`ImageEncodeError::NotContentAddressed`] and
+/// [`ImageEncodeError::DigestMismatch`]) remain fail-closed errors (`CS-34`).
 pub(super) fn encode_image_ref(
     blob_ref: &BlobRef,
     media_type: &str,
     image_resolver: Option<&dyn ImagePayloadResolver>,
-) -> Result<EncodedImageBlock, CopilotError> {
-    let _ = validate_image_media_type(media_type)?;
-    let Some(resolver) = image_resolver else {
+) -> Result<Option<EncodedImageBlock>, CopilotError> {
+    if blob_ref.sha256_digest()?.is_none() {
         return Err(CopilotError::ImageEncode(
-            ImageEncodeError::MissingPayload {
+            ImageEncodeError::NotContentAddressed {
                 blob_ref: blob_ref.clone(),
             },
         ));
+    }
+    let Some(resolver) = image_resolver else {
+        return Ok(None);
     };
-    Ok(resolve_and_encode_image_ref(
-        blob_ref, media_type, resolver, None,
-    )?)
+    match resolve_and_encode_image_ref(blob_ref, media_type, resolver, None) {
+        Ok(encoded) => Ok(Some(encoded)),
+        Err(
+            ImageEncodeError::MissingPayload { .. }
+            | ImageEncodeError::UnsupportedMediaType { .. }
+            | ImageEncodeError::EmptyPayload { .. }
+            | ImageEncodeError::PayloadTooLarge { .. },
+        ) => Ok(None),
+        Err(
+            err @ (ImageEncodeError::DigestMismatch(_)
+            | ImageEncodeError::NotContentAddressed { .. }),
+        ) => Err(CopilotError::ImageEncode(err)),
+    }
 }
 
 /// Map a Wave 0 [`ServiceTier`] hint to the OpenAI-compatible `service_tier` wire token.
@@ -369,7 +388,7 @@ pub fn encode_copilot_request_with_options(
         delivered_injection_ids,
     )?;
 
-    let body = match config.dialect {
+    let (body, has_vision_input) = match config.dialect {
         CopilotApiDialect::ChatCompletions => encode_chat_completions_body(
             config,
             plan,
@@ -392,15 +411,22 @@ pub fn encode_copilot_request_with_options(
         )?,
     };
 
+    let mut headers = resolved_headers.headers;
+    if has_vision_input {
+        headers.insert("copilot-vision-request".to_owned(), "true".to_owned());
+    } else {
+        headers.remove("copilot-vision-request");
+    }
+
     Ok(EncodedCopilotRequest {
         endpoint_url,
         dialect: config.dialect,
         body,
-        headers: resolved_headers.headers,
+        headers,
         initiator: resolved_headers.initiator,
         integration_id: resolved_headers.integration_id,
         billing_mode,
-        has_vision_input: resolved_headers.has_vision_input,
+        has_vision_input,
         strategy,
         next_projection_digest,
         covered_entries,
