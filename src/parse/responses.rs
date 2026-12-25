@@ -3,13 +3,13 @@
 use std::collections::btree_map::Entry;
 
 use oms_contracts::ProviderEvent;
-use oms_provider_support::{SseFrame, ThinkingCallback, parse_chat_token_usage};
+use oms_provider_support::{EventGate, SseFrame, ThinkingCallback, parse_chat_token_usage};
 use serde_json::Value;
 
 use super::{
     ParseContext,
     stream::{
-        AttemptEventSink, CopilotStreamAccumulator, PendingToolCall, ReplyEnd, emit_thinking_delta,
+        CopilotStreamAccumulator, PendingToolCall, ReplyEnd, emit_thinking_delta,
         ensure_acknowledged, wire_index,
     },
 };
@@ -23,7 +23,7 @@ pub(super) async fn process_responses_sse_frame(
     acc: &mut CopilotStreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut AttemptEventSink<'_>,
+    gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<bool, CopilotError> {
     let trimmed = frame.data.trim();
@@ -75,14 +75,14 @@ pub(super) async fn process_responses_sse_frame(
             {
                 acc.response_id = Some(id.to_owned());
             }
-            ensure_acknowledged(acc, ctx, sink).await?;
+            ensure_acknowledged(acc, ctx, gate).await?;
         }
         "response.output_text.delta" => {
-            ensure_acknowledged(acc, ctx, sink).await?;
+            ensure_acknowledged(acc, ctx, gate).await?;
             if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
                 if !delta.is_empty() {
                     acc.text_buf.push_str(delta);
-                    sink.emit_delta(ProviderEvent::TextDelta {
+                    gate.send(ProviderEvent::TextDelta {
                         delta: delta.to_owned(),
                     })
                     .await?;
@@ -90,15 +90,15 @@ pub(super) async fn process_responses_sse_frame(
             }
         }
         "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-            ensure_acknowledged(acc, ctx, sink).await?;
+            ensure_acknowledged(acc, ctx, gate).await?;
             if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
                 if !delta.is_empty() {
-                    emit_thinking_delta(acc, delta, sink, thinking_cb).await?;
+                    emit_thinking_delta(acc, delta, gate, thinking_cb).await?;
                 }
             }
         }
         "response.refusal.delta" => {
-            ensure_acknowledged(acc, ctx, sink).await?;
+            ensure_acknowledged(acc, ctx, gate).await?;
             if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
                 if !delta.is_empty() {
                     acc.refusal_buf.push_str(delta);
@@ -107,14 +107,14 @@ pub(super) async fn process_responses_sse_frame(
             }
         }
         "response.refusal.done" => {
-            ensure_acknowledged(acc, ctx, sink).await?;
+            ensure_acknowledged(acc, ctx, gate).await?;
             acc.had_refusal = true;
             if let Some(refusal) = payload.get("refusal").and_then(Value::as_str) {
                 refusal.clone_into(&mut acc.refusal_buf);
             }
         }
         "response.output_item.added" | "response.output_item.done" => {
-            ensure_acknowledged(acc, ctx, sink).await?;
+            ensure_acknowledged(acc, ctx, gate).await?;
             if let Some(item) = payload.get("item") {
                 let output_index = payload
                     .get("output_index")
@@ -125,13 +125,13 @@ pub(super) async fn process_responses_sse_frame(
             }
         }
         "response.function_call_arguments.delta" => {
-            ensure_acknowledged(acc, ctx, sink).await?;
+            ensure_acknowledged(acc, ctx, gate).await?;
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
             let call = pending_call(acc, &payload, id_alloc)?;
             call.arguments_buf.push_str(delta);
             let logical_call_id = call.logical_call_id;
             if !delta.is_empty() {
-                sink.emit_delta(ProviderEvent::ToolCallArgumentsDelta {
+                gate.send(ProviderEvent::ToolCallArgumentsDelta {
                     logical_call_id,
                     delta_json: delta.to_owned(),
                 })
@@ -139,7 +139,7 @@ pub(super) async fn process_responses_sse_frame(
             }
         }
         "response.function_call_arguments.done" => {
-            ensure_acknowledged(acc, ctx, sink).await?;
+            ensure_acknowledged(acc, ctx, gate).await?;
             let call = pending_call(acc, &payload, id_alloc)?;
             if let Some(args) = payload
                 .get("arguments")
@@ -163,7 +163,7 @@ pub(super) async fn process_responses_sse_frame(
             {
                 acc.response_id = Some(id.to_owned());
             }
-            ensure_acknowledged(acc, ctx, sink).await?;
+            ensure_acknowledged(acc, ctx, gate).await?;
             if let Some(usage) = resp.get("usage").and_then(parse_chat_token_usage) {
                 acc.usage = Some(usage);
             }
@@ -175,7 +175,7 @@ pub(super) async fn process_responses_sse_frame(
             return Ok(true);
         }
         _ => {
-            ensure_acknowledged(acc, ctx, sink).await?;
+            ensure_acknowledged(acc, ctx, gate).await?;
         }
     }
 
@@ -187,7 +187,7 @@ pub(super) async fn ingest_responses_object(
     acc: &mut CopilotStreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut AttemptEventSink<'_>,
+    gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<(), CopilotError> {
     if let Some(id) = payload
@@ -197,7 +197,7 @@ pub(super) async fn ingest_responses_object(
     {
         acc.response_id = Some(id.to_owned());
     }
-    ensure_acknowledged(acc, ctx, sink).await?;
+    ensure_acknowledged(acc, ctx, gate).await?;
 
     if let Some(usage) = payload.get("usage").and_then(parse_chat_token_usage) {
         acc.usage = Some(usage);
@@ -217,7 +217,7 @@ pub(super) async fn ingest_responses_object(
                                 if let Some(text) = part.get("text").and_then(Value::as_str) {
                                     if !text.is_empty() {
                                         acc.text_buf.push_str(text);
-                                        sink.emit_delta(ProviderEvent::TextDelta {
+                                        gate.send(ProviderEvent::TextDelta {
                                             delta: text.to_owned(),
                                         })
                                         .await?;
@@ -231,7 +231,7 @@ pub(super) async fn ingest_responses_object(
                     if let Some(summary) = item.get("summary").and_then(Value::as_array) {
                         for entry in summary {
                             if let Some(text) = entry.get("text").and_then(Value::as_str) {
-                                emit_thinking_delta(acc, text, sink, thinking_cb).await?;
+                                emit_thinking_delta(acc, text, gate, thinking_cb).await?;
                             }
                         }
                     }

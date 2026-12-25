@@ -13,7 +13,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -26,8 +26,9 @@ use oms_contracts::{
 };
 use oms_provider_support::{
     ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ProjectionOutline,
-    ReplayPayloadStore, ResponseBody, RetryPolicy, RetryableHttpOutcome, classify_http_response,
-    estimate_plan_tokens, evaluate_empty_completion_retry, execute_pre_delta_with_retry,
+    ReplayPayloadStore, ResponseBody, RetryPolicy, RetryableHttpOutcome, TurnAckTracker,
+    classify_http_response, estimate_plan_tokens, execute_pre_delta_with_retry,
+    is_benign_empty_completion, is_retryable_sdk_error,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use oms_security_runtime::ScopedHttpCredentialBroker;
@@ -329,7 +330,7 @@ impl CopilotProvider {
             .await
     }
 
-    /// Like [`Self::stream_turn_detailed`], applying Wave 0 [`ModelRequestOptions`].
+    /// Like [`Self::stream_turn_detailed`], applying [`ModelRequestOptions`].
     pub async fn stream_turn_detailed_with_options(
         &self,
         plan: ProviderRequestPlan,
@@ -347,9 +348,7 @@ impl CopilotProvider {
             session_refreshed_on_401: AtomicBool::new(false),
             identity_fallback_used: AtomicBool::new(false),
             active_integration_id: Mutex::new(self.learned_integration_id()),
-            empty_retries_used: AtomicU32::new(0),
-            cumulative_wait_ms: AtomicU64::new(0),
-            policy,
+            ack_tracker: TurnAckTracker::new(),
             event_tx: &event_tx,
         };
 
@@ -357,11 +356,7 @@ impl CopilotProvider {
             &policy,
             &self.cancel_signal,
             self.clock.as_ref(),
-            |delay| {
-                let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
-                saturating_add_u64(&state.cumulative_wait_ms, delay_ms);
-                self.sleep_for_retry(delay)
-            },
+            |delay| self.sleep_for_retry(delay),
             |_attempt_num| self.run_single_attempt(&state),
         )
         .await
@@ -388,7 +383,7 @@ impl CopilotProvider {
 
     /// Execute a streaming Copilot turn with [`ModelRequestOptions`], returning the strongly typed
     /// [`CopilotError`].
-    pub async fn stream_turn_typed_with_options(
+    pub async fn stream_turn_with_options_typed(
         &self,
         plan: ProviderRequestPlan,
         options: ModelRequestOptions,
@@ -557,7 +552,7 @@ impl CopilotProvider {
                 return match outcome {
                     RetryableHttpOutcome::Retryable { retry_after, .. } => {
                         PreDeltaAttemptOutcome::RetryableError {
-                            error: rejection.into_error(broker),
+                            error: rejection.into_error(broker, true, retry_after),
                             emitted_any_delta: false,
                             retry_after,
                         }
@@ -569,7 +564,9 @@ impl CopilotProvider {
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner) = None;
                         }
-                        PreDeltaAttemptOutcome::FatalError(rejection.into_error(broker))
+                        PreDeltaAttemptOutcome::FatalError(
+                            rejection.into_error(broker, false, None),
+                        )
                     }
                 };
             }
@@ -602,6 +599,7 @@ impl CopilotProvider {
                 &parse_ctx,
                 &self.logical_call_ids,
                 state.event_tx,
+                state.ack_tracker.clone(),
                 thinking_callback,
             );
             let mut frames = response.into_frames();
@@ -643,6 +641,7 @@ impl CopilotProvider {
                 &parse_ctx,
                 &self.logical_call_ids,
                 state.event_tx,
+                state.ack_tracker.clone(),
                 thinking_callback,
             )
             .await;
@@ -652,19 +651,7 @@ impl CopilotProvider {
             }
         };
 
-        let used = state.empty_retries_used.load(Ordering::Acquire);
-        let waited = Duration::from_millis(state.cumulative_wait_ms.load(Ordering::Acquire));
-        if evaluate_empty_completion_retry(
-            &staged.outcome.turn,
-            emitted_any_delta,
-            used,
-            waited,
-            &state.policy,
-            0.0,
-        )
-        .should_retry()
-        {
-            saturating_inc_u32(&state.empty_retries_used);
+        if is_benign_empty_completion(&staged.outcome.turn, emitted_any_delta) {
             PreDeltaAttemptOutcome::EmptyCompletion {
                 result: staged,
                 emitted_any_delta,
@@ -764,7 +751,7 @@ impl Provider for CopilotProvider {
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
         envelope.validate()?;
-        self.stream_turn_typed_with_options(envelope.plan, envelope.options, event_tx)
+        self.stream_turn_with_options_typed(envelope.plan, envelope.options, event_tx)
             .await
             .map_err(SdkError::from)
     }
@@ -785,9 +772,7 @@ struct RetryAttemptState<'a> {
     session_refreshed_on_401: AtomicBool,
     identity_fallback_used: AtomicBool,
     active_integration_id: Mutex<Option<String>>,
-    empty_retries_used: AtomicU32,
-    cumulative_wait_ms: AtomicU64,
-    policy: RetryPolicy,
+    ack_tracker: TurnAckTracker,
     event_tx: &'a mpsc::Sender<ProviderEvent>,
 }
 
@@ -795,7 +780,11 @@ fn classify_attempt_error(
     error: CopilotError,
     emitted_any_delta: bool,
 ) -> PreDeltaAttemptOutcome<StagedTurnOutcome, CopilotError> {
-    if is_retryable_transport_error(&error) {
+    let retryable = match &error {
+        CopilotError::Broker(sdk_err) => is_retryable_sdk_error(sdk_err),
+        _ => false,
+    };
+    if retryable {
         PreDeltaAttemptOutcome::RetryableError {
             error,
             emitted_any_delta,
@@ -804,13 +793,6 @@ fn classify_attempt_error(
     } else {
         PreDeltaAttemptOutcome::FatalError(error)
     }
-}
-
-const fn is_retryable_transport_error(error: &CopilotError) -> bool {
-    matches!(
-        error,
-        CopilotError::Broker(SdkError::TimedOut(_) | SdkError::ConnectionLost(_))
-    )
 }
 
 fn alternate_integration_id(current: &str) -> Option<&'static str> {
@@ -823,30 +805,6 @@ fn alternate_integration_id(current: &str) -> Option<&'static str> {
     }
 }
 
-fn saturating_add_u64(counter: &AtomicU64, delta: u64) {
-    let mut current = counter.load(Ordering::Acquire);
-    while let Err(observed) = counter.compare_exchange_weak(
-        current,
-        current.saturating_add(delta),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        current = observed;
-    }
-}
-
-fn saturating_inc_u32(counter: &AtomicU32) {
-    let mut current = counter.load(Ordering::Acquire);
-    while let Err(observed) = counter.compare_exchange_weak(
-        current,
-        current.saturating_add(1),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        current = observed;
-    }
-}
-
 struct HttpRejection {
     status: u16,
     headers: BTreeMap<String, String>,
@@ -854,7 +812,12 @@ struct HttpRejection {
 }
 
 impl HttpRejection {
-    fn into_error(self, broker: Option<&ScopedHttpCredentialBroker>) -> CopilotError {
+    fn into_error(
+        self,
+        broker: Option<&ScopedHttpCredentialBroker>,
+        retryable: bool,
+        retry_after: Option<Duration>,
+    ) -> CopilotError {
         let scrubbed_body;
         let raw_bytes = if let Some(broker) = broker {
             scrubbed_body = broker.scrub_diagnostic(&String::from_utf8_lossy(&self.body));
@@ -867,6 +830,8 @@ impl HttpRejection {
             status: self.status,
             provider_code,
             body_excerpt,
+            retryable,
+            retry_after,
         };
         if let Some(broker) = broker {
             scrub_error_with_broker(error, broker)

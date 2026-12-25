@@ -14,7 +14,7 @@ use oms_provider_support::{
 use serde_json::{Map, Value, json};
 
 use super::{
-    request::{effective_model, encode_image_ref, wire_service_tier},
+    request::{effective_model, encode_image_ref, image_placeholder_text, wire_service_tier},
     tool_results::order_native_tool_results,
 };
 use crate::{
@@ -45,7 +45,7 @@ pub(super) fn encode_responses_body(
     plan: &ProviderRequestPlan,
     input: &ResponsesInput<'_>,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
-) -> Result<Value, CopilotError> {
+) -> Result<(Value, bool), CopilotError> {
     let user_message = |text: &String| {
         json!({
             "type": "message",
@@ -67,7 +67,7 @@ pub(super) fn encode_responses_body(
     let (earlier, current) = new_messages
         .split_at_checked(turn_local_position(new_messages))
         .unwrap_or((new_messages, &[]));
-    encode_responses_message_slice(
+    let earlier_has_images = encode_responses_message_slice(
         earlier,
         call_id_by_logical,
         input.image_resolver,
@@ -75,13 +75,14 @@ pub(super) fn encode_responses_body(
         &mut input_items,
     )?;
     input_items.extend(input.contributions.turn_local.iter().map(user_message));
-    encode_responses_message_slice(
+    let current_has_images = encode_responses_message_slice(
         current,
         call_id_by_logical,
         input.image_resolver,
         last_call_order(earlier),
         &mut input_items,
     )?;
+    let encoded_any_image = earlier_has_images || current_has_images;
 
     let mut body = Map::new();
     body.insert(
@@ -115,6 +116,17 @@ pub(super) fn encode_responses_body(
     }
 
     if let Some(sampling) = sampling {
+        if sampling.top_k().is_some() {
+            return Err(CopilotError::InvalidConfig(
+                "Copilot Responses API does not support `top_k` sampling parameter".to_owned(),
+            ));
+        }
+        if !sampling.stop_sequences().is_empty() {
+            return Err(CopilotError::InvalidConfig(
+                "Copilot Responses API does not support `stop_sequences` sampling parameter"
+                    .to_owned(),
+            ));
+        }
         if let Some(temperature) = sampling.temperature() {
             body.insert("temperature".to_owned(), json!(temperature));
         }
@@ -143,7 +155,7 @@ pub(super) fn encode_responses_body(
         body.insert("tools".to_owned(), Value::Array(encoded_tools));
     }
 
-    Ok(Value::Object(body))
+    Ok((Value::Object(body), encoded_any_image))
 }
 
 fn last_call_order(messages: &[CanonicalMessage]) -> Vec<(LogicalCallId, Option<ProviderCallId>)> {
@@ -159,7 +171,8 @@ fn encode_responses_message_slice(
     image_resolver: Option<&dyn ImagePayloadResolver>,
     mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)>,
     out_items: &mut Vec<Value>,
-) -> Result<(), CopilotError> {
+) -> Result<bool, CopilotError> {
+    let mut encoded_any_image = false;
     let mut idx: usize = 0;
 
     while let Some(msg) = messages.get(idx) {
@@ -185,8 +198,17 @@ fn encode_responses_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            let encoded = encode_image_ref(blob_ref, media_type, image_resolver)?;
-                            content_parts.push(encoded.to_openai_responses_input_image_block());
+                            if let Some(encoded) =
+                                encode_image_ref(blob_ref, media_type, image_resolver)?
+                            {
+                                content_parts.push(encoded.to_openai_responses_input_image_block());
+                                encoded_any_image = true;
+                            } else {
+                                content_parts.push(json!({
+                                    "type": "input_text",
+                                    "text": image_placeholder_text(blob_ref, media_type),
+                                }));
+                            }
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -337,7 +359,7 @@ fn encode_responses_message_slice(
         }
     }
 
-    Ok(())
+    Ok(encoded_any_image)
 }
 
 fn emit_ordered_responses_tool_results(

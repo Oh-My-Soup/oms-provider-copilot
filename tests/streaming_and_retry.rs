@@ -1105,7 +1105,19 @@ async fn explicit_integration_id_override_never_falls_back_on_forbidden_and_prov
         .stream_turn(sample_plan("Pinned surface"), tx)
         .await
         .expect_err("explicit pin must not fall back on 403");
-    assert!(matches!(err, SdkError::Internal(_)));
+    assert!(
+        matches!(
+            err,
+            SdkError::ProviderRejected {
+                status: 403,
+                retryable: false,
+                retry_after: None,
+                context_overflow: false,
+                ..
+            }
+        ),
+        "expected non-retryable 403 ProviderRejected, got {err:?}"
+    );
     assert_eq!(hits.load(Ordering::Acquire), 1);
 
     server.await.expect("server done");
@@ -1631,6 +1643,295 @@ async fn responses_continuation_falls_back_to_full_history_after_401_session_ref
         assert!(log[3].1.get("previous_response_id").is_none());
         assert_eq!(log[3].1["input"].as_array().expect("full input").len(), 3);
     }
+
+    server.await.expect("server done");
+}
+
+#[tokio::test]
+async fn provider_stream_turn_maps_rate_limit_context_overflow_in_stream_and_token_exchange_errors_to_provider_rejected()
+ {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let server_attempts = Arc::clone(&attempts);
+
+    let server = tokio::spawn(async move {
+        // 1. HTTP 429 with Retry-After: 120 (exceeds policy max_delay -> fails fast in 1 attempt).
+        let (mut s1, _) = listener.accept().await.expect("accept 1");
+        let _ = read_request(&mut s1).await;
+        server_attempts.fetch_add(1, Ordering::AcqRel);
+        write_http_json(
+            &mut s1,
+            "429 Too Many Requests",
+            &[("Retry-After", "120")],
+            &json!({ "error": { "code": "rate_limit_exceeded", "message": "slow down" } }),
+        )
+        .await;
+
+        // 2. HTTP 400 with `model_max_prompt_tokens_exceeded` -> context_overflow = true.
+        let (mut s2, _) = listener.accept().await.expect("accept 2");
+        let _ = read_request(&mut s2).await;
+        write_http_json(
+            &mut s2,
+            "400 Bad Request",
+            &[],
+            &json!({
+                "error": {
+                    "code": "model_max_prompt_tokens_exceeded",
+                    "message": "prompt token count exceeds model limit"
+                }
+            }),
+        )
+        .await;
+
+        // 3. In-stream Chat SSE error frame (`server_error`) -> retryable ProviderRejected.
+        let (mut s3, _) = listener.accept().await.expect("accept 3");
+        let _ = read_request(&mut s3).await;
+        write_chunked_sse(
+            &mut s3,
+            &[
+                b"data: {\"error\":{\"code\":\"server_error\",\"message\":\"upstream backend error\"}}\n\n",
+            ],
+        )
+        .await;
+
+        // 4. In-stream Responses `response.failed` with `context_length_exceeded` -> context_overflow = true.
+        let (mut s4, _) = listener.accept().await.expect("accept 4");
+        let _ = read_request(&mut s4).await;
+        write_chunked_sse(
+            &mut s4,
+            &[
+                b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too many tokens\"}}}\n\n",
+            ],
+        )
+        .await;
+    });
+
+    let (chat_provider, _broker1) =
+        build_brokered_provider(&base_url, CopilotApiDialect::ChatCompletions, "tok");
+    let chat_provider = chat_provider
+        .with_retry_policy(RetryPolicy::new(
+            4,
+            Duration::from_millis(10),
+            Duration::from_secs(5),
+            Duration::from_secs(20),
+            0,
+        ))
+        .with_retry_sleep(|_| async {});
+
+    // 1. 429 with Retry-After: 120 -> ProviderRejected { status: 429, retryable: true, retry_after: Some(120s) }
+    let (tx1, _rx1) = mpsc::channel(16);
+    let err_429 = chat_provider
+        .stream_turn(sample_plan("Rate limited"), tx1)
+        .await
+        .expect_err("429 with 120s Retry-After must fail fast");
+    assert!(
+        matches!(
+            err_429,
+            SdkError::ProviderRejected {
+                status: 429,
+                retryable: true,
+                retry_after: Some(delay),
+                context_overflow: false,
+                ..
+            } if delay == Duration::from_secs(120)
+        ),
+        "expected retryable 429 ProviderRejected with 120s retry_after, got {err_429:?}"
+    );
+    assert_eq!(attempts.load(Ordering::Acquire), 1);
+
+    // 2. 400 model_max_prompt_tokens_exceeded -> ProviderRejected { status: 400, context_overflow: true }
+    let (tx2, _rx2) = mpsc::channel(16);
+    let err_overflow = chat_provider
+        .stream_turn(sample_plan("Too long"), tx2)
+        .await
+        .expect_err("400 prompt overflow must fail");
+    assert!(
+        matches!(
+            err_overflow,
+            SdkError::ProviderRejected {
+                status: 400,
+                retryable: false,
+                retry_after: None,
+                context_overflow: true,
+                ..
+            }
+        ),
+        "expected 400 context_overflow ProviderRejected, got {err_overflow:?}"
+    );
+
+    // 3. In-stream SSE error -> ProviderRejected { status: 500, retryable: true }
+    let (tx3, _rx3) = mpsc::channel(16);
+    let err_stream = chat_provider
+        .stream_turn(sample_plan("Stream error"), tx3)
+        .await
+        .expect_err("in-stream SSE error must fail");
+    assert!(
+        matches!(
+            err_stream,
+            SdkError::ProviderRejected {
+                status: 500,
+                retryable: true,
+                retry_after: None,
+                context_overflow: false,
+                ..
+            }
+        ),
+        "expected 500 retryable ProviderRejected for SSE error, got {err_stream:?}"
+    );
+
+    // 4. In-stream Responses `response.failed` context_length_exceeded -> ProviderRejected { status: 400, context_overflow: true }
+    let (resp_provider, _broker2) =
+        build_brokered_provider(&base_url, CopilotApiDialect::Responses, "tok");
+    let (tx4, _rx4) = mpsc::channel(16);
+    let err_resp_overflow = resp_provider
+        .stream_turn(sample_plan("Responses stream overflow"), tx4)
+        .await
+        .expect_err("response.failed context_length_exceeded must fail");
+    assert!(
+        matches!(
+            err_resp_overflow,
+            SdkError::ProviderRejected {
+                status: 400,
+                retryable: false,
+                retry_after: None,
+                context_overflow: true,
+                ..
+            }
+        ),
+        "expected 400 context_overflow ProviderRejected, got {err_resp_overflow:?}"
+    );
+
+    // 5. TokenExchangeFailed maps HTTP error statuses to ProviderRejected and non-HTTP parse failures to Internal.
+    let exchange_503 = SdkError::from(CopilotError::TokenExchangeFailed {
+        status: Some(503),
+        message: "service unavailable".to_owned(),
+    });
+    assert!(matches!(
+        exchange_503,
+        SdkError::ProviderRejected {
+            status: 503,
+            retryable: true,
+            retry_after: None,
+            context_overflow: false,
+            ..
+        }
+    ));
+    let exchange_malformed = SdkError::from(CopilotError::TokenExchangeFailed {
+        status: None,
+        message: "missing token field".to_owned(),
+    });
+    assert!(matches!(exchange_malformed, SdkError::Internal(_)));
+
+    server.await.expect("server done");
+}
+
+#[tokio::test]
+async fn silent_server_timeout_never_retries_and_delivers_early_request_acknowledged() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let server_attempts = Arc::clone(&attempts);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let server_release = Arc::clone(&release);
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept silent server");
+        let _ = read_request(&mut stream).await;
+        server_attempts.fetch_add(1, Ordering::AcqRel);
+        // Acknowledge with 200 + `response.created`, then stay silent past `timeout_ms`.
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("write headers");
+        let created = b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_silent_1\"}}\n\n";
+        let chunk_hdr = format!("{:x}\r\n", created.len());
+        stream.write_all(chunk_hdr.as_bytes()).await.expect("len");
+        stream.write_all(created).await.expect("created");
+        stream.write_all(b"\r\n").await.expect("crlf");
+        stream.flush().await.expect("flush");
+        server_release.notified().await;
+    });
+
+    let fence = LiveEpochFence::initial();
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(fence).expect("broker"));
+    let affinity = ProviderAccountAffinity::new("copilot-acct").expect("affinity");
+    let handle = SecretHandleId::new("copilot-silent-handle").expect("handle");
+    let origin = canonical_origin(&Url::parse(&base_url).expect("url")).expect("origin");
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                handle.clone(),
+                "tok",
+                vec![origin],
+                vec!["/responses".to_owned()],
+            )
+            .expect("entry")
+            .with_credential_scope(oms_contracts::CredentialScope {
+                provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                account: affinity.clone(),
+            })
+            .with_allowed_methods(["POST"]),
+        )
+        .expect("register");
+
+    let config = CopilotConfig::new(CopilotHost::Public, "gpt-5.4", affinity, handle)
+        .with_dialect(CopilotApiDialect::Responses)
+        .with_api_base_url_override(&base_url)
+        .with_timeout_ms(200);
+    let broker_clone = Arc::clone(&broker);
+    let broker_trait: Arc<dyn HttpCredentialBroker> = broker_clone;
+    let provider = CopilotProvider::new(config, broker_trait)
+        .expect("provider")
+        .with_epoch_provider(Arc::new(broker.epochs().clone()))
+        .with_retry_policy(RetryPolicy::new(
+            4,
+            Duration::from_millis(10),
+            Duration::from_secs(1),
+            Duration::from_secs(10),
+            0,
+        ))
+        .with_retry_sleep(|_| async {});
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let err = provider
+        .stream_turn(sample_plan("Think silently"), tx)
+        .await
+        .expect_err("silent server must time out without retrying");
+    release.notify_one();
+
+    assert!(
+        matches!(err, SdkError::TimedOut(_)),
+        "expected SdkError::TimedOut, got {err:?}"
+    );
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        1,
+        "timed-out request must never be retried"
+    );
+
+    let mut saw_ack = false;
+    while let Some(ev) = rx.recv().await {
+        if matches!(
+            ev,
+            ProviderEvent::RequestAcknowledged {
+                response_id: Some(ref id),
+                ..
+            } if id == "resp_silent_1"
+        ) {
+            saw_ack = true;
+        }
+    }
+    assert!(
+        saw_ack,
+        "RequestAcknowledged from response.created must be forwarded immediately even when the attempt fails pre-delta"
+    );
 
     server.await.expect("server done");
 }
