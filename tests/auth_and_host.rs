@@ -1631,3 +1631,244 @@ async fn http_status_and_sse_errors_scrub_copilot_session_hmac_and_registered_br
 
     server.await.expect("server done");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proactive_session_refresh_and_concurrent_billing_probe_do_not_break_in_flight_turns() {
+    use oms_provider_copilot::EpochProvider as _;
+
+    let base_ms = future_base_unix_ms();
+    let clock = Arc::new(MutableClock::new(base_ms));
+    let store = Arc::new(
+        CredentialStore::open_in_memory(
+            Arc::new(InMemoryKeyStore::fixed()),
+            VaultKeyLocator::default(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .expect("open store"),
+    );
+
+    let meta = store
+        .upsert_credential(
+            &ProviderId::github_copilot(),
+            &CredentialSecret::oauth(
+                OAuthTokenSecret::new(
+                    SecretString::new("gho_concurrent_probe_refresh_oauth").expect("secret"),
+                )
+                .with_account_id("concurrent-turn-user"),
+            ),
+            false,
+        )
+        .expect("upsert");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+
+    let exchange_seq = Arc::new(AtomicUsize::new(0));
+    let server_exchanges = Arc::clone(&exchange_seq);
+    let server_base_url = base_url.clone();
+    let server_clock = Arc::clone(&clock);
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let server_shutdown = Arc::clone(&shutdown);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let accept = tokio::select! {
+                () = server_shutdown.notified() => break,
+                res = listener.accept() => res,
+            };
+            let (mut stream, _) = accept.expect("accept");
+            let exchanges = Arc::clone(&server_exchanges);
+            let base = server_base_url.clone();
+            let clk = Arc::clone(&server_clock);
+            tokio::spawn(async move {
+                let req = read_http(&mut stream).await;
+                if req.path == "/copilot_internal/v2/token" {
+                    let seq = exchanges.fetch_add(1, Ordering::AcqRel) + 1;
+                    let now_secs = clk.now_unix_ms() / 1_000;
+                    let exp_secs = now_secs + 1_800;
+                    write_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "token": format!("tid=proactive_gen_{seq};exp={exp_secs};hmac=mac_{seq}"),
+                            "expires_at": exp_secs,
+                            "refresh_in": 1500,
+                            "endpoints": { "api": base }
+                        }),
+                    )
+                    .await;
+                } else if req.path == "/copilot_internal/user" {
+                    write_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "copilot_plan": "business",
+                            "token_based_billing": true,
+                            "endpoints": { "api": base }
+                        }),
+                    )
+                    .await;
+                } else if req.path == "/chat/completions" {
+                    write_sse_response(
+                        &mut stream,
+                        &[
+                            "data: {\"id\":\"chatcmpl-live\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\n",
+                            "data: {\"id\":\"chatcmpl-live\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n",
+                        ],
+                    )
+                    .await;
+                }
+            });
+        }
+    });
+
+    let broker =
+        Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).expect("broker"));
+    let endpoints =
+        CopilotEndpoints::loopback_for_testing(CopilotHost::Public, &base_url, &base_url)
+            .expect("endpoints");
+    let manager = Arc::new(
+        CopilotSessionManager::new(Arc::clone(&store), meta.id, Arc::clone(&broker), endpoints)
+            .expect("manager")
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+            .with_refresh_skew_ms(300_000),
+    );
+
+    // Part A: Turn A acquires gen-1 right before proactive refresh window; clock advances into
+    // proactive refresh window (still before gen-1 expiry); Turn B proactively refreshes to gen-2;
+    // gen-1 must remain usable for in-flight Turn A until expiry!
+    let gen1 = manager.ensure_session().await.expect("initial gen-1");
+    assert_eq!(gen1.generation, 1);
+    clock.advance_ms(1_550_000);
+    let gen2 = manager
+        .ensure_session()
+        .await
+        .expect("proactive refresh to gen-2");
+    assert_eq!(gen2.generation, 2);
+
+    let live_epochs = broker.epochs().current();
+    let inflight_gen1_req = HttpBrokerRequest {
+        method: "POST".to_owned(),
+        url: format!("{base_url}/chat/completions"),
+        headers: BTreeMap::new(),
+        body: b"{}".to_vec(),
+        secret_handle: Some(gen1.secret_handle.clone()),
+        credential_header: Some("authorization".to_owned()),
+        credential_prefix: Some("Bearer ".to_owned()),
+        credential_scope: Some(oms_contracts::CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: meta.account_affinity.clone(),
+        }),
+        redirect_policy: RedirectPolicy::DenyAll,
+        timeout_ms: 5_000,
+        lease_epoch: live_epochs.lease_epoch,
+        policy_epoch: live_epochs.policy_epoch,
+        capability_epoch: live_epochs.capability_epoch,
+    };
+    let inflight_resp = broker
+        .execute_http(inflight_gen1_req.clone())
+        .await
+        .expect("non-expired gen-1 handle must remain valid across proactive refresh");
+    assert_eq!(inflight_resp.status, 200);
+
+    // Part B: Concurrent stream_turn calls racing probe_account_billing() and proactive
+    // ensure_session() refreshes must NEVER fail with StaleEpoch or CapabilityDenied.
+    let config = CopilotConfig::for_session_manager(
+        CopilotHost::Public,
+        "gpt-4.1",
+        meta.account_affinity.clone(),
+    )
+    .with_retry_policy(oms_provider_copilot::RetryPolicy::no_retry());
+    let provider = Arc::new(
+        CopilotProvider::with_session_manager(config, Arc::clone(&manager))
+            .expect("provider")
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
+    );
+
+    let turn_provider = Arc::clone(&provider);
+    let turns_task = tokio::spawn(async move {
+        for idx in 0..25 {
+            let (tx, _rx) = mpsc::channel(16);
+            turn_provider
+                .stream_turn(minimal_user_plan(&format!("concurrent turn {idx}")), tx)
+                .await
+                .expect("stream_turn must survive concurrent probes and proactive refreshes");
+        }
+    });
+
+    let probe_manager = Arc::clone(&manager);
+    let probe_clock = Arc::clone(&clock);
+    let probes_task = tokio::spawn(async move {
+        for idx in 0..20 {
+            let _ = probe_manager
+                .probe_account_billing()
+                .await
+                .expect("probe succeeds");
+            if idx % 5 == 0 {
+                probe_clock.advance_ms(1_550_000);
+                let _ = probe_manager
+                    .ensure_session()
+                    .await
+                    .expect("proactive refresh succeeds");
+            }
+        }
+    });
+
+    turns_task.await.expect("turns task joined");
+    probes_task.await.expect("probes task joined");
+
+    // Part C: Security fail-closed — external host epoch bump with a stale epoch provider MUST
+    // still fail with StaleEpoch, and explicit invalidate_and_revoke() must immediately revoke
+    // BOTH the active lease and any retained retired handles.
+    let frozen_epochs = broker.epochs().current_epochs();
+    broker.epochs().bump_capability().expect("external bump");
+    let stale_provider = CopilotProvider::with_session_manager(
+        CopilotConfig::for_session_manager(
+            CopilotHost::Public,
+            "gpt-4.1",
+            meta.account_affinity.clone(),
+        )
+        .with_retry_policy(oms_provider_copilot::RetryPolicy::no_retry()),
+        Arc::clone(&manager),
+    )
+    .expect("stale provider")
+    .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+    .with_epoch_provider(Arc::new(oms_provider_copilot::StaticEpochProvider::new(
+        frozen_epochs,
+    )));
+    let (tx, _rx) = mpsc::channel(8);
+    let err = stale_provider
+        .stream_turn_typed(minimal_user_plan("must fail stale"), tx)
+        .await
+        .expect_err("external capability_epoch bump must still fail closed");
+    assert!(
+        matches!(err, CopilotError::Broker(oms_sdk::SdkError::StaleEpoch(_))),
+        "expected StaleEpoch on external bump, got {err:?}"
+    );
+
+    // Explicit invalidate_and_revoke must revoke both active and retired handles.
+    let active_before_revoke = manager.ensure_session().await.expect("active lease");
+    clock.advance_ms(1_550_000);
+    let newer_before_revoke = manager.ensure_session().await.expect("proactive lease");
+    assert!(manager.invalidate_and_revoke());
+    let post_revoke_epochs = broker.epochs().current();
+    for handle in [
+        active_before_revoke.secret_handle,
+        newer_before_revoke.secret_handle,
+    ] {
+        let mut req = inflight_gen1_req.clone();
+        req.secret_handle = Some(handle);
+        req.lease_epoch = post_revoke_epochs.lease_epoch;
+        req.policy_epoch = post_revoke_epochs.policy_epoch;
+        req.capability_epoch = post_revoke_epochs.capability_epoch;
+        assert!(
+            broker.execute_http(req).await.is_err(),
+            "invalidate_and_revoke must immediately revoke both active and retired handles"
+        );
+    }
+
+    shutdown.notify_one();
+    server.await.expect("server exited cleanly");
+}

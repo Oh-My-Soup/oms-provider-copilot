@@ -7,7 +7,6 @@
 //! R9–R11, R19, B4, B5).
 
 use std::{
-    collections::BTreeMap,
     fmt,
     future::Future,
     pin::Pin,
@@ -29,10 +28,17 @@ use oms_provider_support::{
     ReplayPayloadStore, ResponseBody, RetryPolicy, RetryableHttpOutcome, classify_http_response,
     estimate_plan_tokens, evaluate_empty_completion_retry, execute_pre_delta_with_retry,
 };
-use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
+use oms_sdk::{CancelSignal, EpochSnapshot, HttpCredentialBroker, Provider, SdkError};
 use oms_security_runtime::ScopedHttpCredentialBroker;
 use tokio::sync::mpsc;
 
+mod http_recovery;
+
+use self::http_recovery::{
+    HttpRejection, alternate_integration_id, classify_attempt_error, saturating_add_u64,
+    saturating_inc_u32,
+};
+pub use self::http_recovery::{is_continuation_expired_http_error, is_copilot_identity_denial};
 use crate::{
     auth::CopilotSessionManager,
     config::{
@@ -43,8 +49,8 @@ use crate::{
         ContributionResolver, EncodeOptions, EncodedCopilotRequest, RequestReplayStrategy,
         encode_copilot_request_with_options,
     },
-    error::{CopilotError, ERROR_FORMAT, scrub_error_with_broker},
-    headers::{COPILOT_CHAT_INTEGRATION_ID, COPILOT_CLI_INTEGRATION_ID, CopilotBillingMode},
+    error::{CopilotError, scrub_error_with_broker},
+    headers::CopilotBillingMode,
     parse::{
         CopilotFrameParser, CopilotTurnOutcome, ParseContext, StagedTurnOutcome, ThinkingCallback,
         parse_copilot_body_staged,
@@ -54,6 +60,10 @@ use crate::{
 /// Upper bound on pre-delta HTTP recovery re-dispatches within a single attempt (`CS-37`):
 /// at most one 401 session refresh, one Responses continuation fallback, and one surface switch.
 const MAX_PRE_DELTA_RECOVERY_HOPS: usize = 3;
+
+/// Upper bound on local pre-send re-dispatches when `CopilotSessionManager` concurrently rotates
+/// a handle or revokes a temporary exchange handle (`CS-37`).
+const MAX_SESSION_EPOCH_RETRIES: usize = 3;
 
 type RetrySleepFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type RetrySleepFn = Arc<dyn Fn(Duration) -> RetrySleepFuture + Send + Sync>;
@@ -271,9 +281,19 @@ impl CopilotProvider {
         secret_handle: &SecretHandleId,
         account_affinity: &ProviderAccountAffinity,
     ) -> Result<HttpBrokerRequest, CopilotError> {
+        let epochs = self.epoch_provider.current_epochs();
+        self.build_http_request_with_epochs(encoded, secret_handle, account_affinity, epochs)
+    }
+
+    fn build_http_request_with_epochs(
+        &self,
+        encoded: &EncodedCopilotRequest,
+        secret_handle: &SecretHandleId,
+        account_affinity: &ProviderAccountAffinity,
+        epochs: EpochSnapshot,
+    ) -> Result<HttpBrokerRequest, CopilotError> {
         let body_bytes = serde_json::to_vec(&encoded.body)
             .map_err(|error| CopilotError::Json(error.to_string()))?;
-        let epochs = self.epoch_provider.current_epochs();
 
         Ok(HttpBrokerRequest {
             method: "POST".to_owned(),
@@ -469,7 +489,15 @@ impl CopilotProvider {
             Err(err) => return PreDeltaAttemptOutcome::FatalError(self.scrub_error(err)),
         };
 
-        let mut opened = match self.open_response(&encoded, &creds).await {
+        let mut opened = match self
+            .open_response_with_session_recovery(
+                state,
+                &mut creds,
+                &mut encoded,
+                active_integration.as_deref(),
+            )
+            .await
+        {
             Ok(outcome) => outcome,
             Err(err) => return classify_attempt_error(self.scrub_error(err), false),
         };
@@ -526,7 +554,15 @@ impl CopilotProvider {
                 Ok(reencoded) => reencoded,
                 Err(err) => return PreDeltaAttemptOutcome::FatalError(self.scrub_error(err)),
             };
-            opened = match self.open_response(&encoded, &creds).await {
+            opened = match self
+                .open_response_with_session_recovery(
+                    state,
+                    &mut creds,
+                    &mut encoded,
+                    active_integration.as_deref(),
+                )
+                .await
+            {
                 Ok(outcome) => outcome,
                 Err(err) => return classify_attempt_error(self.scrub_error(err), false),
             };
@@ -717,13 +753,89 @@ impl CopilotProvider {
         encode_copilot_request_with_options(&self.config, plan, &options)
     }
 
-    async fn open_response(
+    async fn open_response_with_session_recovery(
+        &self,
+        state: &RetryAttemptState<'_>,
+        creds: &mut ActiveCredentials,
+        encoded: &mut EncodedCopilotRequest,
+        cached_integration_id: Option<&str>,
+    ) -> Result<Result<ResponseBody, HttpRejection>, CopilotError> {
+        let Some(ref manager) = self.session_manager else {
+            let epochs = self.epoch_provider.current_epochs();
+            return self.open_response_with_epochs(encoded, creds, epochs).await;
+        };
+
+        let mut retries: usize = 0;
+        loop {
+            let (rev_before, epochs_before) =
+                manager.with_revocation_snapshot(|| self.epoch_provider.current_epochs());
+            match self
+                .open_response_with_epochs(encoded, creds, epochs_before)
+                .await
+            {
+                Ok(outcome) => return Ok(outcome),
+                Err(err) if retries < MAX_SESSION_EPOCH_RETRIES => {
+                    let should_retry = match &err {
+                        CopilotError::Broker(SdkError::StaleEpoch(_)) => {
+                            let (rev_after, epochs_now) = manager
+                                .with_revocation_snapshot(|| self.epoch_provider.current_epochs());
+                            let cap_delta = epochs_now
+                                .capability_epoch
+                                .as_u64()
+                                .saturating_sub(epochs_before.capability_epoch.as_u64());
+                            let rev_delta = rev_after.saturating_sub(rev_before);
+                            epochs_now.lease_epoch == epochs_before.lease_epoch
+                                && epochs_now.policy_epoch == epochs_before.policy_epoch
+                                && cap_delta > 0
+                                && cap_delta <= rev_delta
+                        }
+                        CopilotError::Broker(SdkError::CapabilityDenied(_)) => {
+                            let now_ms = self.clock.now_unix_ms();
+                            manager.cached_lease().is_some_and(|lease| {
+                                lease.secret_handle != creds.secret_handle
+                                    && !lease.is_expired_at(now_ms)
+                            })
+                        }
+                        _ => false,
+                    };
+                    if !should_retry {
+                        return Err(err);
+                    }
+                    let now_ms = self.clock.now_unix_ms();
+                    if let Some(newer) = manager.cached_lease().filter(|lease| {
+                        lease.secret_handle != creds.secret_handle && !lease.is_expired_at(now_ms)
+                    }) {
+                        creds.secret_handle = newer.secret_handle;
+                        creds.account_affinity = newer.account_affinity;
+                        creds.api_base_url_override = Some(newer.api_base_url);
+                        creds.billing_mode_override = Some(newer.billing.mode);
+                        *encoded = self.encode(
+                            state.plan,
+                            state.options,
+                            creds,
+                            cached_integration_id,
+                            state.force_full_history.load(Ordering::Acquire),
+                        )?;
+                    }
+                    retries = retries.saturating_add(1);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn open_response_with_epochs(
         &self,
         encoded: &EncodedCopilotRequest,
         creds: &ActiveCredentials,
+        epochs: EpochSnapshot,
     ) -> Result<Result<ResponseBody, HttpRejection>, CopilotError> {
-        let request =
-            self.build_http_request(encoded, &creds.secret_handle, &creds.account_affinity)?;
+        let request = self.build_http_request_with_epochs(
+            encoded,
+            &creds.secret_handle,
+            &creds.account_affinity,
+            epochs,
+        )?;
         let mut stream_response = self.http_broker.execute_http_stream(request).await?;
         let status = stream_response.status;
         if (200..300).contains(&status) {
@@ -793,119 +905,4 @@ struct RetryAttemptState<'a> {
     cumulative_wait_ms: AtomicU64,
     policy: RetryPolicy,
     event_tx: &'a mpsc::Sender<ProviderEvent>,
-}
-
-fn classify_attempt_error(
-    error: CopilotError,
-    emitted_any_delta: bool,
-) -> PreDeltaAttemptOutcome<StagedTurnOutcome, CopilotError> {
-    if is_retryable_transport_error(&error) {
-        PreDeltaAttemptOutcome::RetryableError {
-            error,
-            emitted_any_delta,
-            retry_after: None,
-        }
-    } else {
-        PreDeltaAttemptOutcome::FatalError(error)
-    }
-}
-
-const fn is_retryable_transport_error(error: &CopilotError) -> bool {
-    matches!(
-        error,
-        CopilotError::Broker(SdkError::TimedOut(_) | SdkError::ConnectionLost(_))
-    )
-}
-
-fn alternate_integration_id(current: &str) -> Option<&'static str> {
-    if current == COPILOT_CHAT_INTEGRATION_ID {
-        Some(COPILOT_CLI_INTEGRATION_ID)
-    } else if current == COPILOT_CLI_INTEGRATION_ID {
-        Some(COPILOT_CHAT_INTEGRATION_ID)
-    } else {
-        None
-    }
-}
-
-fn saturating_add_u64(counter: &AtomicU64, delta: u64) {
-    let mut current = counter.load(Ordering::Acquire);
-    while let Err(observed) = counter.compare_exchange_weak(
-        current,
-        current.saturating_add(delta),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        current = observed;
-    }
-}
-
-fn saturating_inc_u32(counter: &AtomicU32) {
-    let mut current = counter.load(Ordering::Acquire);
-    while let Err(observed) = counter.compare_exchange_weak(
-        current,
-        current.saturating_add(1),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        current = observed;
-    }
-}
-
-struct HttpRejection {
-    status: u16,
-    headers: BTreeMap<String, String>,
-    body: Vec<u8>,
-}
-
-impl HttpRejection {
-    fn into_error(self, broker: Option<&ScopedHttpCredentialBroker>) -> CopilotError {
-        let scrubbed_body;
-        let raw_bytes = if let Some(broker) = broker {
-            scrubbed_body = broker.scrub_diagnostic(&String::from_utf8_lossy(&self.body));
-            scrubbed_body.as_bytes()
-        } else {
-            &self.body
-        };
-        let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(raw_bytes);
-        let error = CopilotError::HttpStatus {
-            status: self.status,
-            provider_code,
-            body_excerpt,
-        };
-        if let Some(broker) = broker {
-            scrub_error_with_broker(error, broker)
-        } else {
-            error
-        }
-    }
-}
-
-/// Whether an HTTP error indicates a Copilot client-identity denial (`403` or `400` with
-/// `error.code == "model_not_supported"`), eligible for one-shot surface fallback.
-pub fn is_copilot_identity_denial(status: u16, body: &[u8]) -> bool {
-    if status == 403 {
-        return true;
-    }
-    if status != 400 {
-        return false;
-    }
-    let (code, _) = ERROR_FORMAT.read_http_error(body);
-    code.as_deref()
-        .is_some_and(|raw| raw.eq_ignore_ascii_case("model_not_supported"))
-}
-
-/// Whether an error response indicates that the server no longer holds `previous_response_id`
-/// (RFC-0001 Scenario 12).
-pub fn is_continuation_expired_http_error(status: u16, body: &[u8]) -> bool {
-    if status != 404 && status != 400 {
-        return false;
-    }
-    let (code, message) = ERROR_FORMAT.read_http_error(body);
-    let code = code.unwrap_or_default().to_ascii_lowercase();
-    let message = message.to_ascii_lowercase();
-    code == "previous_response_not_found"
-        || code == "response_not_found"
-        || message.contains("previous_response")
-        || message.contains("previous response")
-        || (status == 404 && (message.contains("not found") || message.contains("expired")))
 }

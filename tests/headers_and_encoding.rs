@@ -537,3 +537,154 @@ fn model_request_options_map_sampling_and_service_tier_across_both_dialects() {
         serde_json::json!({ "effort": "high" })
     );
 }
+
+#[test]
+fn out_of_order_parallel_tool_results_preserve_canonical_order_across_turn_local_split() {
+    use oms_contracts::{ConnectionEpoch, Continuation, ExecutionOwner, ToolCallSpec};
+    use oms_provider_copilot::encode_copilot_request;
+
+    let call_a = LogicalCallId::new(10);
+    let call_b = LogicalCallId::new(11);
+    let native_a = ProviderCallId::new("call_native_A").expect("native a");
+    let native_b = ProviderCallId::new("call_native_B").expect("native b");
+
+    let make_result = |logical_call_id: LogicalCallId,
+                       native_id: ProviderCallId,
+                       text: &str|
+     -> ToolResultBlock {
+        ToolResultBlock {
+            logical_call_id,
+            provider_call_id: Some(native_id),
+            provider_item_id: None,
+            tool_name: "read_file".to_owned(),
+            outcome: ToolOutcome::Completed {
+                output: ToolOutput {
+                    content_blocks: vec![ContentBlock::Text {
+                        text: text.to_owned(),
+                    }],
+                    details_json: serde_json::json!({}),
+                    is_error: false,
+                    artifacts: Vec::new(),
+                },
+            },
+        }
+    };
+
+    let messages = vec![
+        msg(
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Run two tools in parallel".to_owned(),
+            }],
+        ),
+        msg(
+            2,
+            MessageRole::Assistant,
+            vec![
+                ContentBlock::ToolCall(ToolCallSpec {
+                    logical_call_id: call_a,
+                    provider_call_id: Some(native_a.clone()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "read_file".to_owned(),
+                    arguments_json: serde_json::json!({ "path": "a.rs" }),
+                }),
+                ContentBlock::ToolCall(ToolCallSpec {
+                    logical_call_id: call_b,
+                    provider_call_id: Some(native_b.clone()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "read_file".to_owned(),
+                    arguments_json: serde_json::json!({ "path": "b.rs" }),
+                }),
+            ],
+        ),
+        // Steering user message forces `turn_local_position` to split right before entry 3!
+        msg(
+            3,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Also prioritize file A".to_owned(),
+            }],
+        ),
+        // Tool results arrive out of order: B before A.
+        msg(
+            4,
+            MessageRole::Tool,
+            vec![ContentBlock::ToolResult(make_result(
+                call_b, native_b, "result-B",
+            ))],
+        ),
+        msg(
+            5,
+            MessageRole::Tool,
+            vec![ContentBlock::ToolResult(make_result(
+                call_a, native_a, "result-A",
+            ))],
+        ),
+    ];
+
+    // 1. Chat Completions must carry expected_call_order across the turn-local split.
+    let chat_plan = make_plan(messages.clone());
+    let chat_cfg = static_config(CopilotHost::Public, CopilotApiDialect::ChatCompletions);
+    let chat_encoded =
+        encode_copilot_request(&chat_cfg, &chat_plan, 1_700_000_000_000).expect("encode chat");
+    let chat_tool_ids: Vec<&str> = chat_encoded.body["messages"]
+        .as_array()
+        .expect("chat messages")
+        .iter()
+        .filter(|item| item["role"] == "tool")
+        .filter_map(|item| item["tool_call_id"].as_str())
+        .collect();
+    assert_eq!(chat_tool_ids, vec!["call_native_A", "call_native_B"]);
+
+    // 2. Responses full-history must carry expected_call_order across the turn-local split.
+    let resp_cfg = static_config(CopilotHost::Public, CopilotApiDialect::Responses);
+    let resp_full = encode_copilot_request(&resp_cfg, &chat_plan, 1_700_000_000_000)
+        .expect("encode responses full");
+    let resp_full_ids: Vec<&str> = resp_full.body["input"]
+        .as_array()
+        .expect("responses full input")
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .filter_map(|item| item["call_id"].as_str())
+        .collect();
+    assert_eq!(resp_full_ids, vec!["call_native_A", "call_native_B"]);
+
+    // 3. Responses continuation (`acknowledged_input = [1]`, previous reply = entry 2 so
+    //    `delta_start = 2`, `known = [1, 2]`, `earlier = []`, `current = [3, 4, 5]`) must fall
+    //    back to `known`'s last assistant call order.
+    let prefix_plan = make_plan(messages[..1].to_vec());
+    let prefix_encoded =
+        encode_copilot_request(&resp_cfg, &prefix_plan, 1_700_000_000_000).expect("prefix encode");
+    let mut cont_plan = make_plan(messages);
+    cont_plan.continuation = Some(Continuation {
+        connection_epoch: ConnectionEpoch::initial(),
+        remote_conversation_id: None,
+        previous_response_id: Some("resp_prev_split".to_owned()),
+        acknowledged_input: vec![1],
+        projection_digest: prefix_encoded.next_projection_digest,
+        delivered_injection_ids: Some(prefix_encoded.delivered_injection_ids),
+        expires_at_unix_ms: Some(1_800_000_000_000),
+    });
+
+    let resp_cont = encode_copilot_request_with_options(
+        &resp_cfg,
+        &cont_plan,
+        &EncodeOptions::new(1_700_000_000_000).with_connection_epoch(ConnectionEpoch::initial()),
+    )
+    .expect("encode responses continuation");
+    assert_eq!(
+        resp_cont.body["previous_response_id"],
+        serde_json::json!("resp_prev_split")
+    );
+    let resp_cont_ids: Vec<&str> = resp_cont.body["input"]
+        .as_array()
+        .expect("responses cont input")
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .filter_map(|item| item["call_id"].as_str())
+        .collect();
+    assert_eq!(resp_cont_ids, vec!["call_native_A", "call_native_B"]);
+}

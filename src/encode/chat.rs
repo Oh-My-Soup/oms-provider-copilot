@@ -61,11 +61,13 @@ pub(super) fn encode_chat_completions_body(
         .messages
         .split_at_checked(turn_local_position(&plan.messages))
         .unwrap_or((&plan.messages, &[]));
+    let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
     encode_chat_message_slice(
         earlier,
         config.strip_thinking_history,
         call_id_by_logical,
         image_resolver,
+        &mut expected_call_order,
         &mut wire_messages,
     )?;
     wire_messages.extend(contributions.turn_local.iter().map(user_message));
@@ -74,6 +76,7 @@ pub(super) fn encode_chat_completions_body(
         config.strip_thinking_history,
         call_id_by_logical,
         image_resolver,
+        &mut expected_call_order,
         &mut wire_messages,
     )?;
 
@@ -143,9 +146,9 @@ fn encode_chat_message_slice(
     strip_thinking_history: bool,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     image_resolver: Option<&dyn ImagePayloadResolver>,
+    expected_call_order: &mut Vec<(LogicalCallId, Option<ProviderCallId>)>,
     out_messages: &mut Vec<Value>,
 ) -> Result<(), CopilotError> {
-    let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
     let mut idx: usize = 0;
 
     while let Some(msg) = messages.get(idx) {
@@ -230,7 +233,7 @@ fn encode_chat_message_slice(
                     emit_ordered_chat_tool_results(
                         &inline_tool_results,
                         call_id_by_logical,
-                        &expected_call_order,
+                        expected_call_order,
                         out_messages,
                     )?;
                 }
@@ -238,7 +241,7 @@ fn encode_chat_message_slice(
             }
 
             MessageRole::Assistant => {
-                expected_call_order = extract_host_call_order(msg);
+                *expected_call_order = extract_host_call_order(msg);
                 let mut text_segments: Vec<String> = Vec::new();
                 let mut reasoning_segments: Vec<String> = Vec::new();
                 let mut function_calls: Vec<&ToolCallSpec> = Vec::new();
@@ -350,7 +353,7 @@ fn encode_chat_message_slice(
                 emit_ordered_chat_tool_results(
                     &grouped_results,
                     call_id_by_logical,
-                    &expected_call_order,
+                    expected_call_order,
                     out_messages,
                 )?;
                 expected_call_order.clear();

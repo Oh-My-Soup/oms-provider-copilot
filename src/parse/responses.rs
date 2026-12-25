@@ -79,21 +79,25 @@ pub(super) async fn process_responses_sse_frame(
         }
         "response.output_text.delta" => {
             ensure_acknowledged(acc, ctx, sink).await?;
-            if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
-                if !delta.is_empty() {
-                    acc.text_buf.push_str(delta);
-                    sink.emit_delta(ProviderEvent::TextDelta {
-                        delta: delta.to_owned(),
-                    })
-                    .await?;
+            if !acc.is_isolated() {
+                if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
+                    if !delta.is_empty() {
+                        acc.text_buf.push_str(delta);
+                        sink.emit_delta(ProviderEvent::TextDelta {
+                            delta: delta.to_owned(),
+                        })
+                        .await?;
+                    }
                 }
             }
         }
         "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
             ensure_acknowledged(acc, ctx, sink).await?;
-            if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
-                if !delta.is_empty() {
-                    emit_thinking_delta(acc, delta, sink, thinking_cb).await?;
+            if !acc.is_isolated() {
+                if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
+                    if !delta.is_empty() {
+                        emit_thinking_delta(acc, delta, sink, thinking_cb).await?;
+                    }
                 }
             }
         }
@@ -126,27 +130,31 @@ pub(super) async fn process_responses_sse_frame(
         }
         "response.function_call_arguments.delta" => {
             ensure_acknowledged(acc, ctx, sink).await?;
-            let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
-            let call = pending_call(acc, &payload, id_alloc)?;
-            call.arguments_buf.push_str(delta);
-            let logical_call_id = call.logical_call_id;
-            if !delta.is_empty() {
-                sink.emit_delta(ProviderEvent::ToolCallArgumentsDelta {
-                    logical_call_id,
-                    delta_json: delta.to_owned(),
-                })
-                .await?;
+            if !acc.is_isolated() {
+                let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
+                let call = pending_call(acc, &payload, id_alloc)?;
+                call.arguments_buf.push_str(delta);
+                let logical_call_id = call.logical_call_id;
+                if !delta.is_empty() {
+                    sink.emit_delta(ProviderEvent::ToolCallArgumentsDelta {
+                        logical_call_id,
+                        delta_json: delta.to_owned(),
+                    })
+                    .await?;
+                }
             }
         }
         "response.function_call_arguments.done" => {
             ensure_acknowledged(acc, ctx, sink).await?;
-            let call = pending_call(acc, &payload, id_alloc)?;
-            if let Some(args) = payload
-                .get("arguments")
-                .and_then(Value::as_str)
-                .filter(|args| !args.is_empty())
-            {
-                call.final_arguments = Some(args.to_owned());
+            if !acc.is_isolated() {
+                let call = pending_call(acc, &payload, id_alloc)?;
+                if let Some(args) = payload
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .filter(|args| !args.is_empty())
+                {
+                    call.final_arguments = Some(args.to_owned());
+                }
             }
         }
         "response.completed" | "response.incomplete" | "response.cancelled" => {
@@ -205,13 +213,27 @@ pub(super) async fn ingest_responses_object(
     acc.ingest_responses_status(payload, false, false);
 
     if let Some(outputs) = payload.get("output").and_then(Value::as_array) {
+        // Scan every output message for refusal parts first so refused or content-filtered
+        // responses never emit text, reasoning, or tool-call deltas before isolation.
+        for item in outputs {
+            if item.get("type").and_then(Value::as_str) == Some("message") {
+                if let Some(content) = item.get("content").and_then(Value::as_array) {
+                    for part in content {
+                        acc.ingest_refusal_part(part);
+                    }
+                }
+            }
+        }
+        if acc.is_isolated() {
+            return Ok(());
+        }
+
         for (index, item) in outputs.iter().enumerate() {
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
             match item_type {
                 "message" => {
                     if let Some(content) = item.get("content").and_then(Value::as_array) {
                         for part in content {
-                            acc.ingest_refusal_part(part);
                             let part_type = part.get("type").and_then(Value::as_str).unwrap_or("");
                             if part_type == "output_text" {
                                 if let Some(text) = part.get("text").and_then(Value::as_str) {
@@ -306,7 +328,7 @@ fn ingest_responses_item(
         }
         return Ok(());
     }
-    if item_type != "function_call" {
+    if item_type != "function_call" || acc.is_isolated() {
         return Ok(());
     }
 

@@ -67,11 +67,12 @@ pub(super) fn encode_responses_body(
     let (earlier, current) = new_messages
         .split_at_checked(turn_local_position(new_messages))
         .unwrap_or((new_messages, &[]));
+    let mut expected_call_order = last_call_order(known);
     encode_responses_message_slice(
         earlier,
         call_id_by_logical,
         input.image_resolver,
-        last_call_order(known),
+        &mut expected_call_order,
         &mut input_items,
     )?;
     input_items.extend(input.contributions.turn_local.iter().map(user_message));
@@ -79,7 +80,7 @@ pub(super) fn encode_responses_body(
         current,
         call_id_by_logical,
         input.image_resolver,
-        last_call_order(earlier),
+        &mut expected_call_order,
         &mut input_items,
     )?;
 
@@ -157,7 +158,7 @@ fn encode_responses_message_slice(
     messages: &[CanonicalMessage],
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     image_resolver: Option<&dyn ImagePayloadResolver>,
-    mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)>,
+    expected_call_order: &mut Vec<(LogicalCallId, Option<ProviderCallId>)>,
     out_items: &mut Vec<Value>,
 ) -> Result<(), CopilotError> {
     let mut idx: usize = 0;
@@ -222,7 +223,7 @@ fn encode_responses_message_slice(
                     emit_ordered_responses_tool_results(
                         &inline_tool_results,
                         call_id_by_logical,
-                        &expected_call_order,
+                        expected_call_order,
                         out_items,
                     )?;
                 }
@@ -230,7 +231,7 @@ fn encode_responses_message_slice(
             }
 
             MessageRole::Assistant => {
-                expected_call_order = extract_host_call_order(msg);
+                *expected_call_order = extract_host_call_order(msg);
                 let mut text_parts: Vec<Value> = Vec::new();
                 let mut function_calls: Vec<&ToolCallSpec> = Vec::new();
 
@@ -329,7 +330,7 @@ fn encode_responses_message_slice(
                 emit_ordered_responses_tool_results(
                     &grouped_results,
                     call_id_by_logical,
-                    &expected_call_order,
+                    expected_call_order,
                     out_items,
                 )?;
                 expected_call_order.clear();

@@ -65,6 +65,14 @@ pub const DEFAULT_SESSION_REFRESH_SKEW_MS: u64 = 120_000;
 /// Maximum accepted session token TTL (`CS-37`: 24 hours).
 pub const HARD_MAX_SESSION_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 
+/// Maximum non-expired superseded session leases retained during proactive refreshes (`CS-37`).
+const MAX_RETIRED_SESSION_LEASES: usize = 4;
+
+struct RetiredSessionLease {
+    secret_handle: SecretHandleId,
+    expires_at_unix_ms: u64,
+}
+
 /// Build the [`OAuthProviderDescriptor`] for GitHub Copilot RFC 8628 Device-Code OAuth targeting
 /// `host` (`github.com` or validated [`crate::EnterpriseHost`]).
 pub fn copilot_oauth_descriptor(host: &CopilotHost) -> OAuthProviderDescriptor {
@@ -300,6 +308,8 @@ pub struct CopilotSessionManager {
     refresh_skew_ms: u64,
     timeout_ms: u64,
     cache: Mutex<Option<CopilotSessionLease>>,
+    retired_leases: Mutex<Vec<RetiredSessionLease>>,
+    internal_revocation_count: Mutex<u64>,
     refresh_lock: tokio::sync::Mutex<()>,
     last_generation: AtomicU64,
     last_exchange_id: AtomicU64,
@@ -345,6 +355,8 @@ impl CopilotSessionManager {
             refresh_skew_ms: DEFAULT_SESSION_REFRESH_SKEW_MS,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             cache: Mutex::new(None),
+            retired_leases: Mutex::new(Vec::new()),
+            internal_revocation_count: Mutex::new(0),
             refresh_lock: tokio::sync::Mutex::new(()),
             last_generation: AtomicU64::new(0),
             last_exchange_id: AtomicU64::new(0),
@@ -429,15 +441,94 @@ impl CopilotSessionManager {
             .clone()
     }
 
-    /// Clear the cached session lease and immediately revoke its opaque handle from
-    /// [`ScopedHttpCredentialBroker`]. Returns `true` if a handle was revoked.
+    /// Clear the cached session lease and immediately revoke its opaque handle (plus any
+    /// retired leases awaiting expiry) from [`ScopedHttpCredentialBroker`]. Returns `true` if
+    /// any handle was revoked.
     pub fn invalidate_and_revoke(&self) -> bool {
         let previous = self
             .cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        previous.is_some_and(|lease| self.broker.revoke_secret(&lease.secret_handle))
+        let retired = std::mem::take(
+            &mut *self
+                .retired_leases
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let mut revoked_any =
+            previous.is_some_and(|lease| self.broker.revoke_secret(&lease.secret_handle));
+        for lease in retired {
+            if self.broker.revoke_secret(&lease.secret_handle) {
+                revoked_any = true;
+            }
+        }
+        revoked_any
+    }
+
+    /// Execute `snapshot` serialized against this manager's internal handle revocations,
+    /// returning `(internal_revocation_count, snapshot())`.
+    ///
+    /// Allows [`crate::CopilotProvider`] to distinguish `capability_epoch` increments caused by
+    /// this manager's own temporary exchange handles or superseded-lease cleanup from external
+    /// host revocations (`B3`).
+    pub(crate) fn with_revocation_snapshot<T>(&self, snapshot: impl FnOnce() -> T) -> (u64, T) {
+        let count = self
+            .internal_revocation_count
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (*count, snapshot())
+    }
+
+    fn revoke_internal_handle(&self, handle: &SecretHandleId) -> bool {
+        let mut count = self
+            .internal_revocation_count
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let removed = self.broker.revoke_secret(handle);
+        if removed {
+            *count = count.saturating_add(1);
+        }
+        removed
+    }
+
+    fn revoke_internal_brokered_handle(&self, handle: &BrokeredCredentialHandle) -> usize {
+        let mut count = self
+            .internal_revocation_count
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let revoked = revoke_brokered_handle(&self.broker, handle);
+        *count = count.saturating_add(u64::try_from(revoked).unwrap_or(u64::MAX));
+        revoked
+    }
+
+    fn sweep_retired_leases(&self, now_ms: u64) {
+        let to_revoke: Vec<SecretHandleId> = {
+            let mut retired = self
+                .retired_leases
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut expired = Vec::new();
+            let mut retained = Vec::with_capacity(retired.len());
+            for lease in retired.drain(..) {
+                if lease.expires_at_unix_ms <= now_ms {
+                    expired.push(lease.secret_handle);
+                } else {
+                    retained.push(lease);
+                }
+            }
+            if retained.len() > MAX_RETIRED_SESSION_LEASES {
+                let overflow = retained.len().saturating_sub(MAX_RETIRED_SESSION_LEASES);
+                for evicted in retained.drain(..overflow) {
+                    expired.push(evicted.secret_handle);
+                }
+            }
+            *retired = retained;
+            expired
+        };
+        for handle in to_revoke {
+            let _ = self.revoke_internal_handle(&handle);
+        }
     }
 
     /// Return a fresh [`CopilotSessionLease`], using the cached lease when valid or performing a
@@ -632,11 +723,25 @@ impl CopilotSessionManager {
             .unwrap_or_else(PoisonError::into_inner)
             .replace(new_lease.clone());
 
+        let post_exchange_now_ms = self.clock.now_unix_ms();
         if let Some(old_lease) = previous {
             if old_lease.secret_handle != new_lease.secret_handle {
-                let _ = self.broker.revoke_secret(&old_lease.secret_handle);
+                if !force_refresh && !old_lease.is_expired_at(post_exchange_now_ms) {
+                    // Retain the still-valid handle through its broker-enforced expiry so
+                    // concurrent turns that already acquired `old_lease` finish cleanly.
+                    self.retired_leases
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(RetiredSessionLease {
+                            secret_handle: old_lease.secret_handle,
+                            expires_at_unix_ms: old_lease.expires_at_unix_ms,
+                        });
+                } else {
+                    let _ = self.revoke_internal_handle(&old_lease.secret_handle);
+                }
             }
         }
+        self.sweep_retired_leases(post_exchange_now_ms);
 
         Ok(new_lease)
     }
@@ -720,7 +825,7 @@ impl CopilotSessionManager {
             .store
             .register_in_broker(self.credential_id, &self.broker, &spec)?;
         Ok(ExchangeHandleGuard {
-            broker: &self.broker,
+            manager: self,
             handle,
         })
     }
@@ -741,13 +846,13 @@ fn allocate_checked_counter(counter: &AtomicU64, label: &str) -> Result<u64, Cop
 }
 
 struct ExchangeHandleGuard<'a> {
-    broker: &'a ScopedHttpCredentialBroker,
+    manager: &'a CopilotSessionManager,
     handle: BrokeredCredentialHandle,
 }
 
 impl Drop for ExchangeHandleGuard<'_> {
     fn drop(&mut self) {
-        let _ = revoke_brokered_handle(self.broker, &self.handle);
+        let _ = self.manager.revoke_internal_brokered_handle(&self.handle);
     }
 }
 
