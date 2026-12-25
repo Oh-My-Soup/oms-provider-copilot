@@ -23,6 +23,7 @@ use oms_provider_copilot::{
     infer_copilot_initiator, parse_initiator_header_override,
 };
 use oms_provider_support::{MAX_INLINE_IMAGE_BYTES, encode_base64};
+use oms_sdk::SdkError;
 
 fn make_plan(messages: Vec<CanonicalMessage>) -> ProviderRequestPlan {
     ProviderRequestPlan {
@@ -325,7 +326,7 @@ fn multimodal_image_ref_encodes_for_chat_and_responses_and_sets_vision_header() 
     let expected_data_uri = format!("data:image/png;base64,{}", encode_base64(&png_bytes));
 
     let mut resolver = InMemoryImagePayloadResolver::new();
-    resolver.insert(blob_ref.clone(), png_bytes);
+    resolver.insert(blob_ref.clone(), png_bytes.clone());
 
     let plan = make_plan(vec![msg(
         1,
@@ -393,32 +394,112 @@ fn multimodal_image_ref_encodes_for_chat_and_responses_and_sets_vision_header() 
         })
     );
 
-    // Fail-closed error cases:
-    // 1. Disallowed MIME (SVG) rejected before checking resolver.
-    let svg_plan = make_plan(vec![msg(
+    // Degraded placeholder fallback cases (do not wedge subsequent session turns):
+    // 1. Disallowed/unsupported MIME (SVG, BMP, v3 application/octet-stream) -> text placeholder
+    //    without setting `copilot-vision-request`.
+    for unsupported_mime in ["image/svg+xml", "image/bmp", "application/octet-stream"] {
+        let unsupported_plan = make_plan(vec![msg(
+            1,
+            MessageRole::User,
+            vec![ContentBlock::ImageRef {
+                blob_ref: blob_ref.clone(),
+                media_type: unsupported_mime.to_owned(),
+            }],
+        )]);
+        let encoded_chat = encode_copilot_request_with_options(
+            &chat_cfg,
+            &unsupported_plan,
+            &EncodeOptions::new(1_000).with_image_resolver(&resolver),
+        )
+        .expect("unsupported MIME must degrade to placeholder");
+        assert!(!encoded_chat.has_vision_input);
+        assert!(!encoded_chat.headers.contains_key("copilot-vision-request"));
+        assert_eq!(
+            encoded_chat.body["messages"][0]["content"],
+            serde_json::json!(format!("[image_ref: {unsupported_mime} {blob_ref}]"))
+        );
+    }
+
+    // 2. Missing resolver degrades to text placeholder in both Chat Completions and Responses.
+    let no_resolver_chat =
+        encode_copilot_request_with_options(&chat_cfg, &plan, &EncodeOptions::new(1_000))
+            .expect("missing resolver degrades to placeholder in chat");
+    assert!(!no_resolver_chat.has_vision_input);
+    assert!(
+        !no_resolver_chat
+            .headers
+            .contains_key("copilot-vision-request")
+    );
+    assert_eq!(
+        no_resolver_chat.body["messages"][0]["content"],
+        serde_json::json!(format!(
+            "Describe this screenshot\n[image_ref: image/png {blob_ref}]"
+        ))
+    );
+    let no_resolver_resp =
+        encode_copilot_request_with_options(&resp_cfg, &plan, &EncodeOptions::new(1_000))
+            .expect("missing resolver degrades to placeholder in responses");
+    assert!(!no_resolver_resp.has_vision_input);
+    assert_eq!(
+        no_resolver_resp.body["input"][0]["content"][1],
+        serde_json::json!({
+            "type": "input_text",
+            "text": format!("[image_ref: image/png {blob_ref}]")
+        })
+    );
+
+    // 3. Empty payload degrades to text placeholder.
+    let empty_bytes: Vec<u8> = Vec::new();
+    let empty_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&empty_bytes));
+    let mut empty_resolver = InMemoryImagePayloadResolver::new();
+    empty_resolver.insert(empty_ref.clone(), empty_bytes);
+    let empty_plan = make_plan(vec![msg(
         1,
         MessageRole::User,
         vec![ContentBlock::ImageRef {
-            blob_ref: blob_ref.clone(),
-            media_type: "image/svg+xml".to_owned(),
+            blob_ref: empty_ref.clone(),
+            media_type: "image/png".to_owned(),
         }],
     )]);
-    assert!(matches!(
-        encode_copilot_request_with_options(&chat_cfg, &svg_plan, &EncodeOptions::new(1_000)),
-        Err(CopilotError::ImageEncode(
-            ImageEncodeError::UnsupportedMediaType { .. }
-        ))
-    ));
+    let empty_encoded = encode_copilot_request_with_options(
+        &chat_cfg,
+        &empty_plan,
+        &EncodeOptions::new(1_000).with_image_resolver(&empty_resolver),
+    )
+    .expect("empty image payload degrades to placeholder");
+    assert!(!empty_encoded.has_vision_input);
+    assert_eq!(
+        empty_encoded.body["messages"][0]["content"],
+        serde_json::json!(format!("[image_ref: image/png {empty_ref}]"))
+    );
 
-    // 2. Missing resolver fails closed with MissingPayload.
-    assert!(matches!(
-        encode_copilot_request_with_options(&chat_cfg, &plan, &EncodeOptions::new(1_000)),
-        Err(CopilotError::ImageEncode(
-            ImageEncodeError::MissingPayload { .. }
-        ))
-    ));
+    // 4. Oversized payload (> 20 MiB) degrades to text placeholder.
+    let huge_bytes = vec![0xAB; MAX_INLINE_IMAGE_BYTES + 1];
+    let huge_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&huge_bytes));
+    let mut huge_resolver = InMemoryImagePayloadResolver::new();
+    huge_resolver.insert(huge_ref.clone(), huge_bytes);
+    let huge_plan = make_plan(vec![msg(
+        1,
+        MessageRole::User,
+        vec![ContentBlock::ImageRef {
+            blob_ref: huge_ref.clone(),
+            media_type: "image/jpeg".to_owned(),
+        }],
+    )]);
+    let huge_encoded = encode_copilot_request_with_options(
+        &chat_cfg,
+        &huge_plan,
+        &EncodeOptions::new(1_000).with_image_resolver(&huge_resolver),
+    )
+    .expect("oversized image payload degrades to placeholder");
+    assert!(!huge_encoded.has_vision_input);
+    assert_eq!(
+        huge_encoded.body["messages"][0]["content"],
+        serde_json::json!(format!("[image_ref: image/jpeg {huge_ref}]"))
+    );
 
-    // 3. Digest mismatch fails closed.
+    // Fail-closed integrity error cases:
+    // 5. Digest mismatch fails closed.
     let mut bad_resolver = InMemoryImagePayloadResolver::new();
     bad_resolver.insert(blob_ref.clone(), b"tampered-bytes".to_vec());
     assert!(matches!(
@@ -432,29 +513,34 @@ fn multimodal_image_ref_encodes_for_chat_and_responses_and_sets_vision_header() 
         )))
     ));
 
-    // 4. Oversized payload fails closed.
-    let huge_bytes = vec![0xAB; MAX_INLINE_IMAGE_BYTES + 1];
-    let huge_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&huge_bytes));
-    let mut huge_resolver = InMemoryImagePayloadResolver::new();
-    huge_resolver.insert(huge_ref.clone(), huge_bytes);
-    let huge_plan = make_plan(vec![msg(
+    // 6. Non-content-addressed BlobRef fails closed (with or without resolver) and maps to
+    //    SdkError::InvalidArgument.
+    let opaque_ref = BlobRef::new("blob:opaque-image").expect("valid opaque blob ref");
+    let mut opaque_resolver = InMemoryImagePayloadResolver::new();
+    opaque_resolver.insert(opaque_ref.clone(), png_bytes);
+    let opaque_plan = make_plan(vec![msg(
         1,
         MessageRole::User,
         vec![ContentBlock::ImageRef {
-            blob_ref: huge_ref,
-            media_type: "image/jpeg".to_owned(),
+            blob_ref: opaque_ref,
+            media_type: "image/png".to_owned(),
         }],
     )]);
-    assert!(matches!(
-        encode_copilot_request_with_options(
-            &chat_cfg,
-            &huge_plan,
-            &EncodeOptions::new(1_000).with_image_resolver(&huge_resolver),
-        ),
-        Err(CopilotError::ImageEncode(
-            ImageEncodeError::PayloadTooLarge { .. }
-        ))
-    ));
+    for opts in [
+        EncodeOptions::new(1_000).with_image_resolver(&opaque_resolver),
+        EncodeOptions::new(1_000),
+    ] {
+        let opaque_err = encode_copilot_request_with_options(&chat_cfg, &opaque_plan, &opts)
+            .expect_err("non-sha256 image ref must fail closed");
+        assert!(matches!(
+            opaque_err,
+            CopilotError::ImageEncode(ImageEncodeError::NotContentAddressed { .. })
+        ));
+        assert!(matches!(
+            SdkError::from(opaque_err),
+            SdkError::InvalidArgument(_)
+        ));
+    }
 }
 
 // ============================================================================
@@ -535,5 +621,37 @@ fn model_request_options_map_sampling_and_service_tier_across_both_dialects() {
     assert_eq!(
         resp_encoded.body["reasoning"],
         serde_json::json!({ "effort": "high" })
+    );
+
+    // Unsupported sampling parameters fail closed as SdkError::InvalidArgument (CS-34):
+    // 1. `top_k` is unsupported in both Chat Completions and Responses dialects.
+    let top_k_options = ModelRequestOptions::new()
+        .with_sampling(SamplingParams::new().with_top_k(40).expect("top_k"))
+        .expect("sampling");
+    for cfg in [&chat_cfg, &resp_cfg] {
+        let err = encode_copilot_request_with_options(
+            cfg,
+            &plan,
+            &EncodeOptions::new(1_000).with_model_options(&top_k_options),
+        )
+        .expect_err("top_k must fail closed");
+        let sdk_err = SdkError::from(err);
+        assert!(
+            matches!(sdk_err, SdkError::InvalidArgument(ref msg) if msg.contains("top_k")),
+            "expected InvalidArgument naming top_k, got {sdk_err:?}"
+        );
+    }
+
+    // 2. `stop_sequences` is unsupported in Responses dialect.
+    let stop_err = encode_copilot_request_with_options(
+        &resp_cfg,
+        &plan,
+        &EncodeOptions::new(1_000).with_model_options(&model_options),
+    )
+    .expect_err("Responses must reject stop_sequences fail-closed");
+    let stop_sdk_err = SdkError::from(stop_err);
+    assert!(
+        matches!(stop_sdk_err, SdkError::InvalidArgument(ref msg) if msg.contains("stop_sequences")),
+        "expected InvalidArgument naming stop_sequences, got {stop_sdk_err:?}"
     );
 }

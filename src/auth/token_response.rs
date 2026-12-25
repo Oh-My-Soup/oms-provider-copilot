@@ -44,16 +44,15 @@ pub(super) fn parse_token_exchange_response(
     now_unix_ms: u64,
     refresh_skew_ms: u64,
 ) -> Result<ExchangedSessionToken, CopilotError> {
-    let payload: Value =
-        serde_json::from_slice(body).map_err(|_| CopilotError::TokenExchangeFailed {
-            status: Some(200),
-            message: "Copilot /copilot_internal/v2/token returned malformed JSON".to_owned(),
-        })?;
+    let payload: Value = serde_json::from_slice(body).map_err(|_| {
+        CopilotError::MalformedResponse(
+            "Copilot /copilot_internal/v2/token returned malformed JSON".to_owned(),
+        )
+    })?;
     if !payload.is_object() {
-        return Err(CopilotError::TokenExchangeFailed {
-            status: Some(200),
-            message: "Copilot /copilot_internal/v2/token response was not a JSON object".to_owned(),
-        });
+        return Err(CopilotError::MalformedResponse(
+            "Copilot /copilot_internal/v2/token response was not a JSON object".to_owned(),
+        ));
     }
 
     let raw_token_str = payload
@@ -61,9 +60,10 @@ pub(super) fn parse_token_exchange_response(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| CopilotError::TokenExchangeFailed {
-            status: Some(200),
-            message: "Copilot token exchange response missing `token`".to_owned(),
+        .ok_or_else(|| {
+            CopilotError::MalformedResponse(
+                "Copilot token exchange response missing `token`".to_owned(),
+            )
         })?;
 
     let token_metadata = extract_session_token_metadata(raw_token_str);
@@ -90,21 +90,18 @@ pub(super) fn parse_token_exchange_response(
         _ => match refresh_in_ms {
             Some(delta_ms) => now_unix_ms.saturating_add(delta_ms),
             None => {
-                return Err(CopilotError::TokenExchangeFailed {
-                    status: Some(200),
-                    message:
-                        "Copilot token exchange response missing valid `expires_at` or `refresh_in`"
-                            .to_owned(),
-                });
+                return Err(CopilotError::MalformedResponse(
+                    "Copilot token exchange response missing valid `expires_at` or `refresh_in`"
+                        .to_owned(),
+                ));
             }
         },
     };
 
     if expires_at_unix_ms <= now_unix_ms {
-        return Err(CopilotError::TokenExchangeFailed {
-            status: Some(200),
-            message: "Copilot token exchange returned an already-expired session token".to_owned(),
-        });
+        return Err(CopilotError::MalformedResponse(
+            "Copilot token exchange returned an already-expired session token".to_owned(),
+        ));
     }
 
     let skew_target = expires_at_unix_ms.saturating_sub(refresh_skew_ms);

@@ -1,11 +1,13 @@
 //! Error definitions for `oms-provider-copilot` (RFC-0001 §4.4 Slot 1, B4, B5, R19).
 
+use std::time::Duration;
+
 use oms_auth::AuthError;
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
     ErrorCodeField, ErrorScrub, JsonErrorFormat, LogicalCallIdsExhausted, REDACTED_CREDENTIAL,
-    ResponseFrameError, SseUtf8Error, UnresolvedContribution, WireCallIdConflict,
-    scrub_error_label, scrub_error_message,
+    ResponseFrameError, SseUtf8Error, StreamReceiverClosed, UnresolvedContribution,
+    WireCallIdConflict, is_retryable_http_status, scrub_error_label, scrub_error_message,
 };
 pub use oms_provider_support::{
     call_correlation::MalformedCorrelationKind, media::ImageEncodeError,
@@ -64,11 +66,14 @@ pub enum CopilotError {
     #[error("invalid GitHub Copilot provider config: {0}")]
     InvalidConfig(String),
 
-    /// Short-lived Copilot session token exchange (`copilot_internal/v2/token`) failed.
-    #[error("Copilot session token exchange failed{}: {message}", format_opt_status(*.status))]
+    /// GitHub refused to exchange the login for a short-lived Copilot session token
+    /// (`copilot_internal/v2/token`), or to describe its account.
+    #[error("Copilot session token exchange failed (HTTP {status}): {message}")]
     TokenExchangeFailed {
-        status: Option<u16>,
+        status: u16,
         message: String,
+        retryable: bool,
+        retry_after: Option<Duration>,
     },
 
     /// Underlying `oms-auth` credential store or OAuth error (sanitized, non-secret).
@@ -85,6 +90,8 @@ pub enum CopilotError {
         status: u16,
         provider_code: Option<String>,
         body_excerpt: String,
+        retryable: bool,
+        retry_after: Option<Duration>,
     },
 
     /// Copilot emitted an explicit error event or failed response payload.
@@ -168,6 +175,12 @@ impl From<ResponseFrameError> for CopilotError {
     }
 }
 
+impl From<StreamReceiverClosed> for CopilotError {
+    fn from(_: StreamReceiverClosed) -> Self {
+        Self::StreamReceiverClosed
+    }
+}
+
 impl From<CopilotError> for SdkError {
     fn from(err: CopilotError) -> Self {
         match err {
@@ -177,11 +190,59 @@ impl From<CopilotError> for SdkError {
             | CopilotError::InvalidEnterpriseHost(msg)
             | CopilotError::InvalidEndpointUrl(msg)
             | CopilotError::InvalidCacheRoutingKey(msg) => Self::InvalidArgument(msg),
+            CopilotError::HttpStatus {
+                status,
+                ref provider_code,
+                ref body_excerpt,
+                retryable,
+                retry_after,
+            } => {
+                let context_overflow = status == 400
+                    && is_copilot_context_overflow(provider_code.as_deref(), body_excerpt);
+                Self::ProviderRejected {
+                    status,
+                    retryable,
+                    retry_after,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
+            CopilotError::ProviderError {
+                ref code,
+                ref message,
+            } => {
+                let context_overflow = is_copilot_context_overflow(code.as_deref(), message);
+                let (status, retryable) = if context_overflow {
+                    (400, false)
+                } else {
+                    copilot_provider_error_status_and_retryable(code.as_deref())
+                };
+                Self::ProviderRejected {
+                    status,
+                    retryable,
+                    retry_after: None,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
+            CopilotError::TokenExchangeFailed {
+                status,
+                retryable,
+                retry_after,
+                ..
+            } => Self::ProviderRejected {
+                status,
+                retryable,
+                retry_after,
+                context_overflow: false,
+                message: err.to_string(),
+            },
             CopilotError::ImageEncode(ref image_err) => match image_err {
                 ImageEncodeError::MissingPayload { .. } => Self::NotFound(image_err.to_string()),
                 ImageEncodeError::UnsupportedMediaType { .. }
                 | ImageEncodeError::EmptyPayload { .. }
                 | ImageEncodeError::PayloadTooLarge { .. }
+                | ImageEncodeError::NotContentAddressed { .. }
                 | ImageEncodeError::DigestMismatch(_) => {
                     Self::InvalidArgument(image_err.to_string())
                 }
@@ -194,15 +255,65 @@ impl From<CopilotError> for SdkError {
             CopilotError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }
-            other => Self::Internal(other.to_string()),
+            CopilotError::MalformedNativeCorrelation { .. }
+            | CopilotError::Auth(_)
+            | CopilotError::IdOverflow(_)
+            | CopilotError::MalformedResponse(_)
+            | CopilotError::UnresolvedContribution(_)
+            | CopilotError::Json(_) => Self::Internal(err.to_string()),
         }
     }
 }
 
-fn format_opt_status(status: Option<u16>) -> String {
-    match status {
-        Some(code) => format!(" (HTTP {code})"),
-        None => String::new(),
+fn is_copilot_context_overflow(code: Option<&str>, message: &str) -> bool {
+    let code_matches = code.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed.eq_ignore_ascii_case("model_max_prompt_tokens_exceeded")
+            || trimmed.eq_ignore_ascii_case("context_length_exceeded")
+    });
+    if code_matches {
+        return true;
+    }
+    // A throttled request is worth a retry, also when its message is about a token limit.
+    if copilot_provider_error_status_and_retryable(code).0 == 429 {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("model_max_prompt_tokens_exceeded")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("exceeds the token limit")
+}
+
+fn copilot_provider_error_status_and_retryable(code: Option<&str>) -> (u16, bool) {
+    let Some(raw) = code.map(str::trim).filter(|text| !text.is_empty()) else {
+        return (500, false);
+    };
+    if let Ok(status @ 400..=599) = raw.parse::<u16>() {
+        return (status, is_retryable_http_status(status));
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "model_max_prompt_tokens_exceeded"
+        | "context_length_exceeded"
+        | "invalid_request_error"
+        | "invalid_value"
+        | "model_not_supported"
+        | "bad_request" => (400, false),
+        "authentication_error" | "invalid_api_key" | "unauthorized" => (401, false),
+        "permission_denied" | "forbidden" | "insufficient_quota" => (403, false),
+        "not_found" | "model_not_found" | "previous_response_not_found" | "response_not_found" => {
+            (404, false)
+        }
+        "timeout" | "request_timeout" => (408, true),
+        "rate_limit_exceeded"
+        | "too_many_requests"
+        | "tokens_per_minute_limit_exceeded"
+        | "requests_per_minute_limit_exceeded" => (429, true),
+        "server_error" | "internal_error" | "internal_server_error" => (500, true),
+        "service_unavailable" | "overloaded" | "overloaded_error" | "engine_overloaded_error" => {
+            (503, true)
+        }
+        _ => (500, false),
     }
 }
 
@@ -256,11 +367,15 @@ pub(crate) fn scrub_error_with_broker(
             status,
             provider_code,
             body_excerpt,
+            retryable,
+            retry_after,
         } => CopilotError::HttpStatus {
             status,
             provider_code: provider_code
                 .map(|code| scrub_copilot_error_label(&broker.scrub_diagnostic(&code))),
             body_excerpt: scrub_copilot_error_text(&broker.scrub_diagnostic(&body_excerpt)),
+            retryable,
+            retry_after,
         },
         CopilotError::ProviderError { code, message } => CopilotError::ProviderError {
             code: code.map(|raw| scrub_copilot_error_label(&broker.scrub_diagnostic(&raw))),
@@ -281,12 +396,17 @@ pub(crate) fn scrub_error_with_broker(
                 .map(|raw| scrub_copilot_error_label(&broker.scrub_diagnostic(&raw))),
             detail: scrub_copilot_error_text(&broker.scrub_diagnostic(&detail)),
         },
-        CopilotError::TokenExchangeFailed { status, message } => {
-            CopilotError::TokenExchangeFailed {
-                status,
-                message: scrub_copilot_error_text(&broker.scrub_diagnostic(&message)),
-            }
-        }
+        CopilotError::TokenExchangeFailed {
+            status,
+            message,
+            retryable,
+            retry_after,
+        } => CopilotError::TokenExchangeFailed {
+            status,
+            message: scrub_copilot_error_text(&broker.scrub_diagnostic(&message)),
+            retryable,
+            retry_after,
+        },
         CopilotError::Auth(msg) => {
             CopilotError::Auth(scrub_copilot_error_text(&broker.scrub_diagnostic(&msg)))
         }

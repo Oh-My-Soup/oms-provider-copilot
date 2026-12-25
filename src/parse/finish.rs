@@ -51,14 +51,10 @@ impl StagedTurnOutcome {
 pub(super) fn finalize_copilot_turn_staged(
     mut acc: CopilotStreamAccumulator,
     ctx: &ParseContext,
-    pending_ack: Option<ProviderEvent>,
+    mut terminal_events: Vec<ProviderEvent>,
 ) -> Result<StagedTurnOutcome, CopilotError> {
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
-    let mut terminal_events = Vec::new();
-    if let Some(ack) = pending_ack {
-        terminal_events.push(ack);
-    }
 
     let is_content_filter = acc.finish_reason_raw.as_deref() == Some("content_filter");
     let is_refusal = acc.had_refusal || acc.finish_reason_raw.as_deref() == Some("refusal");

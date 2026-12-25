@@ -7,9 +7,8 @@ use oms_contracts::{
     ReplayCompatibilityKey, ServiceTier,
 };
 use oms_provider_support::{
-    EncodedImageBlock, ImageEncodeError, ImagePayloadResolver, full_history_call_ids,
-    native_call_ids, resolve_and_encode_image_ref, resolve_request_contributions,
-    validate_image_media_type,
+    ImagePayloadResolver, full_history_call_ids, native_call_ids, resolve_request_contributions,
+    scrub_error_label,
 };
 use oms_sdk::ContributionResolver;
 use serde_json::{Value, json};
@@ -17,6 +16,7 @@ use serde_json::{Value, json};
 use super::{
     chat::encode_chat_completions_body,
     continuation::{ContinuationEval, evaluate_continuation},
+    images::RequestImages,
     responses::{ResponsesInput, encode_responses_body},
 };
 use crate::{
@@ -117,27 +117,9 @@ impl<'a> EncodeOptions<'a> {
     }
 }
 
-/// Validate and resolve a canonical [`oms_contracts::ContentBlock::ImageRef`] fail-closed.
-///
-/// Validates `media_type` against the strict raster MIME allowlist before checking resolver
-/// availability so disallowed media types always fail with
-/// [`ImageEncodeError::UnsupportedMediaType`].
-pub(super) fn encode_image_ref(
-    blob_ref: &BlobRef,
-    media_type: &str,
-    image_resolver: Option<&dyn ImagePayloadResolver>,
-) -> Result<EncodedImageBlock, CopilotError> {
-    let _ = validate_image_media_type(media_type)?;
-    let Some(resolver) = image_resolver else {
-        return Err(CopilotError::ImageEncode(
-            ImageEncodeError::MissingPayload {
-                blob_ref: blob_ref.clone(),
-            },
-        ));
-    };
-    Ok(resolve_and_encode_image_ref(
-        blob_ref, media_type, resolver, None,
-    )?)
+/// Format an explicit text placeholder when an inline image cannot be encoded.
+pub(super) fn image_placeholder_text(blob_ref: &BlobRef, media_type: &str) -> String {
+    format!("[image_ref: {} {blob_ref}]", scrub_error_label(media_type))
 }
 
 /// Map a Wave 0 [`ServiceTier`] hint to the OpenAI-compatible `service_tier` wire token.
@@ -369,13 +351,14 @@ pub fn encode_copilot_request_with_options(
         delivered_injection_ids,
     )?;
 
-    let body = match config.dialect {
+    let images = RequestImages::resolve(&plan.messages, delta_start, options.image_resolver)?;
+    let (body, has_vision_input) = match config.dialect {
         CopilotApiDialect::ChatCompletions => encode_chat_completions_body(
             config,
             plan,
             &contributions,
             &call_id_by_logical,
-            options.image_resolver,
+            images,
             options.model_options,
         )?,
         CopilotApiDialect::Responses => encode_responses_body(
@@ -385,22 +368,29 @@ pub fn encode_copilot_request_with_options(
                 previous_response_id,
                 delta_start,
                 contributions: &contributions,
-                image_resolver: options.image_resolver,
                 model_options: options.model_options,
             },
             &call_id_by_logical,
+            images,
         )?,
     };
+
+    let mut headers = resolved_headers.headers;
+    if has_vision_input {
+        headers.insert("copilot-vision-request".to_owned(), "true".to_owned());
+    } else {
+        headers.remove("copilot-vision-request");
+    }
 
     Ok(EncodedCopilotRequest {
         endpoint_url,
         dialect: config.dialect,
         body,
-        headers: resolved_headers.headers,
+        headers,
         initiator: resolved_headers.initiator,
         integration_id: resolved_headers.integration_id,
         billing_mode,
-        has_vision_input: resolved_headers.has_vision_input,
+        has_vision_input,
         strategy,
         next_projection_digest,
         covered_entries,

@@ -34,7 +34,7 @@ use oms_provider_copilot::{
     detect_billing_mode, login_copilot_device_code, parse_copilot_user_account_info,
     read_token_based_billing,
 };
-use oms_sdk::HttpCredentialBroker;
+use oms_sdk::{HttpCredentialBroker, SdkError};
 use oms_security_runtime::{LiveEpochFence, ScopedHttpCredentialBroker};
 use serde_json::{Value, json};
 use tokio::{
@@ -1001,6 +1001,16 @@ async fn token_exchange_scrubs_secrets_rejects_malformed_or_untrusted_payloads_a
         )
         .await;
 
+        // 1b. 429 that says when to try again.
+        let (mut throttled, _) = listener.accept().await.expect("accept 1b");
+        let _ = read_http(&mut throttled).await;
+        write_json_response(
+            &mut throttled,
+            "429 Too Many Requests\r\nRetry-After: 17",
+            &json!({ "message": "slow down" }),
+        )
+        .await;
+
         // 2. 200 missing `token` field.
         let (mut s2, _) = listener.accept().await.expect("accept 2");
         let _ = read_http(&mut s2).await;
@@ -1064,10 +1074,7 @@ async fn token_exchange_scrubs_secrets_rejects_malformed_or_untrusted_payloads_a
     let err1 = manager.ensure_session().await.expect_err("403 must fail");
     assert!(matches!(
         err1,
-        CopilotError::TokenExchangeFailed {
-            status: Some(403),
-            ..
-        }
+        CopilotError::TokenExchangeFailed { status: 403, .. }
     ));
     let rendered = format!("{err1} | {err1:?}");
     assert!(
@@ -1075,17 +1082,30 @@ async fn token_exchange_scrubs_secrets_rejects_malformed_or_untrusted_payloads_a
         "raw secret leaked into token exchange error: {rendered}"
     );
 
-    // 2. Missing token rejected fail-closed.
+    // 1b. The delay that GitHub asks for reaches the runtime.
+    let throttled = manager.ensure_session().await.expect_err("429 must fail");
     assert!(matches!(
-        manager.ensure_session().await,
-        Err(CopilotError::TokenExchangeFailed { .. })
+        SdkError::from(throttled),
+        SdkError::ProviderRejected {
+            status: 429,
+            retryable: true,
+            retry_after: Some(delay),
+            ..
+        } if delay == Duration::from_secs(17)
     ));
 
-    // 3. Already-expired token rejected fail-closed.
-    assert!(matches!(
-        manager.ensure_session().await,
-        Err(CopilotError::TokenExchangeFailed { .. })
-    ));
+    // 2. and 3. A reply without a token or with an expired one is no refusal with status 200.
+    for case in ["missing token", "expired token"] {
+        let error = manager.ensure_session().await.expect_err(case);
+        assert!(
+            matches!(error, CopilotError::MalformedResponse(_)),
+            "{case}"
+        );
+        assert!(
+            matches!(SdkError::from(error), SdkError::Internal(_)),
+            "{case}"
+        );
+    }
 
     // 4. Untrusted third-party endpoint rejected fail-closed.
     assert!(matches!(

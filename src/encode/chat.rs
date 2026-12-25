@@ -8,13 +8,14 @@ use oms_contracts::{
     ToolDescriptor, ToolResultBlock,
 };
 use oms_provider_support::{
-    ImagePayloadResolver, ResolvedContributions, encode_tool_outcome, extract_host_call_order,
-    join_instructions, scrub_error_label, turn_local_position,
+    ResolvedContributions, encode_tool_outcome, extract_host_call_order, join_instructions,
+    scrub_error_label, turn_local_position,
 };
 use serde_json::{Map, Value, json};
 
 use super::{
-    request::{effective_model, encode_image_ref, wire_service_tier},
+    images::RequestImages,
+    request::{effective_model, image_placeholder_text, wire_service_tier},
     tool_results::order_native_tool_results,
 };
 use crate::{
@@ -39,9 +40,9 @@ pub(super) fn encode_chat_completions_body(
     plan: &ProviderRequestPlan,
     contributions: &ResolvedContributions,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
-    image_resolver: Option<&dyn ImagePayloadResolver>,
+    mut images: RequestImages,
     model_options: Option<&ModelRequestOptions>,
-) -> Result<Value, CopilotError> {
+) -> Result<(Value, bool), CopilotError> {
     let mut wire_messages: Vec<Value> = Vec::new();
 
     if let Some(instr) = join_instructions(
@@ -61,21 +62,24 @@ pub(super) fn encode_chat_completions_body(
         .messages
         .split_at_checked(turn_local_position(&plan.messages))
         .unwrap_or((&plan.messages, &[]));
-    encode_chat_message_slice(
+    let earlier_has_images = encode_chat_message_slice(
         earlier,
+        0,
         config.strip_thinking_history,
         call_id_by_logical,
-        image_resolver,
+        &mut images,
         &mut wire_messages,
     )?;
     wire_messages.extend(contributions.turn_local.iter().map(user_message));
-    encode_chat_message_slice(
+    let current_has_images = encode_chat_message_slice(
         current,
+        earlier.len(),
         config.strip_thinking_history,
         call_id_by_logical,
-        image_resolver,
+        &mut images,
         &mut wire_messages,
     )?;
+    let encoded_any_image = earlier_has_images || current_has_images;
 
     let mut body = Map::new();
     body.insert(
@@ -102,6 +106,12 @@ pub(super) fn encode_chat_completions_body(
     }
 
     if let Some(sampling) = sampling {
+        if sampling.top_k().is_some() {
+            return Err(CopilotError::InvalidConfig(
+                "Copilot Chat Completions API does not support `top_k` sampling parameter"
+                    .to_owned(),
+            ));
+        }
         if let Some(temperature) = sampling.temperature() {
             body.insert("temperature".to_owned(), json!(temperature));
         }
@@ -130,7 +140,7 @@ pub(super) fn encode_chat_completions_body(
         body.insert("tools".to_owned(), Value::Array(encoded_tools));
     }
 
-    Ok(Value::Object(body))
+    Ok((Value::Object(body), encoded_any_image))
 }
 
 enum ChatContentPart {
@@ -140,12 +150,14 @@ enum ChatContentPart {
 
 fn encode_chat_message_slice(
     messages: &[CanonicalMessage],
+    first_message: usize,
     strip_thinking_history: bool,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
-    image_resolver: Option<&dyn ImagePayloadResolver>,
+    images: &mut RequestImages,
     out_messages: &mut Vec<Value>,
-) -> Result<(), CopilotError> {
+) -> Result<bool, CopilotError> {
     let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
+    let mut encoded_any_image = false;
     let mut idx: usize = 0;
 
     while let Some(msg) = messages.get(idx) {
@@ -161,7 +173,7 @@ fn encode_chat_message_slice(
                 let mut has_images = false;
                 let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
 
-                for block in &msg.content {
+                for (block_idx, block) in msg.content.iter().enumerate() {
                     match block {
                         ContentBlock::Text { text } if !text.is_empty() => {
                             parts.push(ChatContentPart::Text(text.clone()));
@@ -173,11 +185,17 @@ fn encode_chat_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            let encoded = encode_image_ref(blob_ref, media_type, image_resolver)?;
-                            parts.push(ChatContentPart::Image(
-                                encoded.to_openai_chat_image_url_block(),
-                            ));
-                            has_images = true;
+                            if let Some(encoded) = images.take(first_message + idx, block_idx) {
+                                parts.push(ChatContentPart::Image(
+                                    encoded.to_openai_chat_image_url_block(),
+                                ));
+                                has_images = true;
+                                encoded_any_image = true;
+                            } else {
+                                parts.push(ChatContentPart::Text(image_placeholder_text(
+                                    blob_ref, media_type,
+                                )));
+                            }
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -358,7 +376,7 @@ fn encode_chat_message_slice(
         }
     }
 
-    Ok(())
+    Ok(encoded_any_image)
 }
 
 fn emit_ordered_chat_tool_results(
