@@ -19,8 +19,10 @@
 //!   `/chat/completions` and `/responses` with RFC-0001 B4 native call-ID correlation and refusal
 //!   isolation.
 //! - **Wave 0 Parity**: Pre-delta transient HTTP and empty-completion retry via
-//!   `oms_provider_support::run_pre_delta_turn`, size-limited multimodal `ImageRef`
-//!   encoding, and [`oms_sdk::Provider::stream_turn_with_options`] (`ModelRequestOptions`).
+//!   `oms_provider_support::run_pre_delta_turn`, bounded multimodal `ImageRef` encoding, and
+//!   [`oms_sdk::Provider::stream_turn_with_options`] (`ModelRequestOptions`). Missing,
+//!   unsupported, and over-budget images degrade to named text placeholders; only a missing or
+//!   mismatched content digest is an error.
 
 #![forbid(unsafe_code)]
 
