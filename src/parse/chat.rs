@@ -107,6 +107,28 @@ async fn ingest_chat_delta(
         }
     }
 
+    if let Some(parts) = obj.get("content").and_then(Value::as_array) {
+        for part in parts {
+            if part.get("type").and_then(Value::as_str) == Some("refusal") {
+                if let Some(refusal) = part
+                    .get("refusal")
+                    .or_else(|| part.get("text"))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    acc.refusal_buf.push_str(refusal);
+                    acc.had_refusal = true;
+                }
+            }
+        }
+    }
+
+    // Never emit assistant text, reasoning, or tool-call deltas once the turn is refused or
+    // content-filtered (`R10`): finalization isolates the turn completely.
+    if acc.is_isolated() {
+        return Ok(());
+    }
+
     if let Some(opaque) = obj
         .get("reasoning_opaque")
         .and_then(Value::as_str)
@@ -158,17 +180,7 @@ async fn ingest_chat_delta(
                         emit_thinking_delta(acc, text, gate, thinking_cb).await?;
                     }
                 }
-                "refusal" => {
-                    if let Some(refusal) = part
-                        .get("refusal")
-                        .or_else(|| part.get("text"))
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                    {
-                        acc.refusal_buf.push_str(refusal);
-                        acc.had_refusal = true;
-                    }
-                }
+                "refusal" => {}
                 _ => {
                     if let Some(text) = part.get("text").and_then(Value::as_str) {
                         if !text.is_empty() {

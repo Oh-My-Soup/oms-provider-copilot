@@ -438,6 +438,180 @@ async fn refusal_and_content_filter_turns_are_isolated() {
     assert!(saw_refusal_diag);
 }
 
+#[tokio::test]
+async fn refused_and_content_filtered_payloads_suppress_all_deltas_and_thinking_callbacks() {
+    use oms_provider_copilot::{ThinkingCallback, parse_copilot_body};
+
+    let alloc = LogicalCallIdAllocator::default();
+    let thinking_hits = Arc::new(AtomicUsize::new(0));
+    let hits_cb = Arc::clone(&thinking_hits);
+    let cb: ThinkingCallback = Arc::new(move |_delta: &str| {
+        hits_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    // 1. Chat JSON with finish_reason="content_filter" + content + reasoning + refusal + tool_calls.
+    let chat_filtered = serde_json::to_vec(&json!({
+        "id": "chatcmpl-cf",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "content_filter",
+            "message": {
+                "role": "assistant",
+                "content": "blocked output",
+                "reasoning_text": "blocked thought",
+                "refusal": "policy filter",
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_blocked",
+                    "type": "function",
+                    "function": { "name": "shell", "arguments": "{\"cmd\":\"rm\"}" }
+                }]
+            }
+        }]
+    }))
+    .expect("serialize chat filtered");
+    let chat_ctx = sample_parse_context(CopilotApiDialect::ChatCompletions);
+    let (tx, mut rx) = mpsc::channel(32);
+    let outcome = parse_copilot_body(&chat_filtered, &chat_ctx, &alloc, &tx, Some(&cb))
+        .await
+        .expect("chat content_filter isolated");
+    assert_eq!(
+        outcome.turn.finish_reason,
+        ProviderFinishReason::ContentFilter
+    );
+    assert_eq!(outcome.turn.assistant_content.len(), 0);
+    assert_eq!(outcome.turn.tool_calls.len(), 0);
+    drop(tx);
+    while let Some(ev) = rx.recv().await {
+        assert!(
+            !matches!(
+                ev,
+                ProviderEvent::TextDelta { .. }
+                    | ProviderEvent::ReasoningDelta { .. }
+                    | ProviderEvent::ToolCallArgumentsDelta { .. }
+            ),
+            "filtered Chat JSON must not emit assistant deltas: {ev:?}"
+        );
+    }
+
+    // 2. Chat JSON content array where refusal appears AFTER text and thinking parts.
+    let chat_array_refusal = serde_json::to_vec(&json!({
+        "id": "chatcmpl-arr-ref",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": "hidden thought" },
+                    { "type": "text", "text": "leaked text" },
+                    { "type": "refusal", "refusal": "cannot comply" }
+                ]
+            }
+        }]
+    }))
+    .expect("serialize chat array refusal");
+    let (tx, mut rx) = mpsc::channel(32);
+    let outcome = parse_copilot_body(&chat_array_refusal, &chat_ctx, &alloc, &tx, Some(&cb))
+        .await
+        .expect("chat array refusal isolated");
+    assert_eq!(outcome.turn.finish_reason, ProviderFinishReason::Refusal);
+    assert_eq!(outcome.turn.assistant_content.len(), 0);
+    drop(tx);
+    while let Some(ev) = rx.recv().await {
+        assert!(
+            !matches!(
+                ev,
+                ProviderEvent::TextDelta { .. }
+                    | ProviderEvent::ReasoningDelta { .. }
+                    | ProviderEvent::ToolCallArgumentsDelta { .. }
+            ),
+            "refused Chat content array must not emit assistant deltas: {ev:?}"
+        );
+    }
+
+    // 3. Responses JSON with status="incomplete" + content_filter + reasoning + output_text.
+    let resp_ctx = sample_parse_context(CopilotApiDialect::Responses);
+    let resp_filtered = serde_json::to_vec(&json!({
+        "id": "resp-cf",
+        "status": "incomplete",
+        "incomplete_details": { "reason": "content_filter" },
+        "output": [
+            { "type": "reasoning", "summary": [{ "type": "summary_text", "text": "blocked summary" }] },
+            { "type": "message", "content": [{ "type": "output_text", "text": "blocked text" }] }
+        ]
+    }))
+    .expect("serialize responses filtered");
+    let (tx, mut rx) = mpsc::channel(32);
+    let outcome = parse_copilot_body(&resp_filtered, &resp_ctx, &alloc, &tx, Some(&cb))
+        .await
+        .expect("responses content_filter isolated");
+    assert_eq!(
+        outcome.turn.finish_reason,
+        ProviderFinishReason::ContentFilter
+    );
+    assert_eq!(outcome.turn.assistant_content.len(), 0);
+    drop(tx);
+    while let Some(ev) = rx.recv().await {
+        assert!(
+            !matches!(
+                ev,
+                ProviderEvent::TextDelta { .. }
+                    | ProviderEvent::ReasoningDelta { .. }
+                    | ProviderEvent::ToolCallArgumentsDelta { .. }
+            ),
+            "filtered Responses JSON must not emit assistant deltas: {ev:?}"
+        );
+    }
+
+    // 4. Responses SSE where text/reasoning/tool deltas arrive AFTER response.refusal.delta.
+    let resp_sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-sse-ref\"}}\n\n",
+        "event: response.refusal.delta\n",
+        "data: {\"type\":\"response.refusal.delta\",\"delta\":\"policy refusal\"}\n\n",
+        "event: response.refusal.done\n",
+        "data: {\"type\":\"response.refusal.done\",\"refusal\":\"policy refusal\"}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"post-refusal text\"}\n\n",
+        "event: response.reasoning_text.delta\n",
+        "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"post-refusal thought\"}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"a\\\":1}\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-sse-ref\",\"status\":\"completed\",\"output\":[]}}\n\n",
+    );
+    let (tx, mut rx) = mpsc::channel(32);
+    let outcome = parse_copilot_stream(resp_sse.as_bytes(), &resp_ctx, &alloc, &tx, Some(&cb))
+        .await
+        .expect("responses SSE refusal isolated");
+    assert_eq!(outcome.turn.finish_reason, ProviderFinishReason::Refusal);
+    assert_eq!(outcome.turn.assistant_content.len(), 0);
+    assert_eq!(outcome.turn.tool_calls.len(), 0);
+    drop(tx);
+    let mut saw_refusal = false;
+    while let Some(ev) = rx.recv().await {
+        if matches!(ev, ProviderEvent::RefusalDiagnostic { .. }) {
+            saw_refusal = true;
+        }
+        assert!(
+            !matches!(
+                ev,
+                ProviderEvent::TextDelta { .. }
+                    | ProviderEvent::ReasoningDelta { .. }
+                    | ProviderEvent::ToolCallArgumentsDelta { .. }
+            ),
+            "Responses SSE after refusal must not emit assistant deltas: {ev:?}"
+        );
+    }
+    assert!(saw_refusal);
+    assert_eq!(
+        thinking_hits.load(Ordering::SeqCst),
+        0,
+        "thinking callback must never fire for refused or content-filtered payloads"
+    );
+}
+
 // ============================================================================
 // Pre-Delta 429 / 503 Retry, Post-Delta Non-Retry, Empty Completion, Identity Fallback
 // ============================================================================

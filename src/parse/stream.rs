@@ -70,6 +70,14 @@ pub(super) struct CopilotStreamAccumulator {
 }
 
 impl CopilotStreamAccumulator {
+    pub(super) fn is_isolated(&self) -> bool {
+        self.had_refusal
+            || matches!(
+                self.finish_reason_raw.as_deref(),
+                Some("content_filter" | "refusal")
+            )
+    }
+
     pub(super) fn next_tool_index(&self) -> Result<usize, CopilotError> {
         self.tool_calls.keys().next_back().map_or(Ok(0), |last| {
             last.checked_add(1).ok_or_else(|| {

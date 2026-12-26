@@ -68,12 +68,13 @@ pub(super) fn encode_responses_body(
     let (earlier, current) = new_messages
         .split_at_checked(turn_local_position(new_messages))
         .unwrap_or((new_messages, &[]));
+    let mut expected_call_order = last_call_order(known);
     let earlier_has_images = encode_responses_message_slice(
         earlier,
         known.len(),
         call_id_by_logical,
         &mut images,
-        last_call_order(known),
+        &mut expected_call_order,
         &mut input_items,
     )?;
     input_items.extend(input.contributions.turn_local.iter().map(user_message));
@@ -82,7 +83,7 @@ pub(super) fn encode_responses_body(
         known.len() + earlier.len(),
         call_id_by_logical,
         &mut images,
-        last_call_order(earlier),
+        &mut expected_call_order,
         &mut input_items,
     )?;
     let encoded_any_image = earlier_has_images || current_has_images;
@@ -173,7 +174,7 @@ fn encode_responses_message_slice(
     first_message: usize,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     images: &mut RequestImages,
-    mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)>,
+    expected_call_order: &mut Vec<(LogicalCallId, Option<ProviderCallId>)>,
     out_items: &mut Vec<Value>,
 ) -> Result<bool, CopilotError> {
     let mut encoded_any_image = false;
@@ -246,7 +247,7 @@ fn encode_responses_message_slice(
                     emit_ordered_responses_tool_results(
                         &inline_tool_results,
                         call_id_by_logical,
-                        &expected_call_order,
+                        expected_call_order,
                         out_items,
                     )?;
                 }
@@ -254,7 +255,7 @@ fn encode_responses_message_slice(
             }
 
             MessageRole::Assistant => {
-                expected_call_order = extract_host_call_order(msg);
+                *expected_call_order = extract_host_call_order(msg);
                 let mut text_parts: Vec<Value> = Vec::new();
                 let mut function_calls: Vec<&ToolCallSpec> = Vec::new();
 
@@ -353,7 +354,7 @@ fn encode_responses_message_slice(
                 emit_ordered_responses_tool_results(
                     &grouped_results,
                     call_id_by_logical,
-                    &expected_call_order,
+                    expected_call_order,
                     out_items,
                 )?;
                 expected_call_order.clear();
