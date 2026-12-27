@@ -10,7 +10,7 @@ use std::{
     fmt,
     future::Future,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -374,7 +374,7 @@ impl CopilotProvider {
             options: &options,
             conn_epoch,
             force_full_history: AtomicBool::new(false),
-            session_refreshed_on_401: AtomicBool::new(false),
+            rejected_session: OnceLock::new(),
             identity_fallback_used: AtomicBool::new(false),
             active_integration_id: Mutex::new(self.learned_integration_id()),
             selected: Mutex::new(None),
@@ -482,7 +482,11 @@ impl CopilotProvider {
         state: &RetryAttemptState<'_>,
         ack_tracker: TurnAckTracker,
     ) -> PreDeltaAttemptOutcome<PendingTurnCommit, CopilotError> {
-        let mut creds = match self.resolve_active_credentials(None).await {
+        // Retrying a failed forced exchange must never resend the rejected handle.
+        let mut creds = match self
+            .resolve_active_credentials(state.rejected_session.get())
+            .await
+        {
             Ok(active) => active,
             Err(err) => return classify_request_error(self.scrub_error(err)),
         };
@@ -528,7 +532,10 @@ impl CopilotProvider {
 
             if self.session_manager.is_some()
                 && rejection.status == 401
-                && !state.session_refreshed_on_401.swap(true, Ordering::AcqRel)
+                && state
+                    .rejected_session
+                    .set(creds.secret_handle.clone())
+                    .is_ok()
             {
                 creds = match self
                     .resolve_active_credentials(Some(&creds.secret_handle))
@@ -898,7 +905,7 @@ struct RetryAttemptState<'a> {
     options: &'a ModelRequestOptions,
     conn_epoch: ConnectionEpoch,
     force_full_history: AtomicBool,
-    session_refreshed_on_401: AtomicBool,
+    rejected_session: OnceLock<SecretHandleId>,
     identity_fallback_used: AtomicBool,
     active_integration_id: Mutex<Option<String>>,
     /// Whole outcome of the last completed attempt, because [`run_pre_delta_turn`] returns only the

@@ -959,6 +959,152 @@ fn billing_mode_detection_covers_individual_business_enterprise_and_token_based_
     );
 }
 
+async fn exchange_fixture() -> (
+    TcpListener,
+    Arc<MutableClock>,
+    Arc<CopilotSessionManager>,
+    CopilotConfig,
+) {
+    let clock = Arc::new(MutableClock::new(future_base_unix_ms()));
+    let store = Arc::new(
+        CredentialStore::open_in_memory(
+            Arc::new(InMemoryKeyStore::fixed()),
+            VaultKeyLocator::default(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .expect("open store"),
+    );
+    let meta = store
+        .upsert_credential(
+            &ProviderId::github_copilot(),
+            &CredentialSecret::oauth(OAuthTokenSecret::new(
+                SecretString::new("gho_fixture").expect("secret"),
+            )),
+            false,
+        )
+        .expect("upsert");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let endpoints = CopilotEndpoints::loopback_for_testing(CopilotHost::Public, &base, &base)
+        .expect("endpoints");
+    let broker =
+        Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).expect("broker"));
+    let manager = CopilotSessionManager::new(store, meta.id, broker, endpoints)
+        .expect("manager")
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    let config =
+        CopilotConfig::for_session_manager(CopilotHost::Public, "gpt-4.1", meta.account_affinity);
+    (listener, clock, Arc::new(manager), config)
+}
+
+async fn answer_exchange(listener: &TcpListener, expires_at: Option<u64>) {
+    let (mut stream, _) = listener.accept().await.expect("exchange");
+    assert_eq!(
+        read_http(&mut stream).await.path,
+        "/copilot_internal/v2/token"
+    );
+    let Some(expiry) = expires_at else {
+        write_json_response(
+            &mut stream,
+            "503 Unavailable\r\nRetry-After: 3",
+            &json!({"message":"busy"}),
+        )
+        .await;
+        return;
+    };
+
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    write_json_response(
+        &mut stream,
+        "200 OK",
+        &json!({
+            "token": "tid=test_session", "expires_at": expiry, "refresh_in": 1500,
+            "endpoints": {"api": base}
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn transient_exchange_retries_before_sending_the_model_request() {
+    check_exchange_retry(false).await;
+}
+
+#[tokio::test]
+async fn transient_exchange_after_401_never_replays_the_rejected_handle() {
+    check_exchange_retry(true).await;
+}
+
+async fn check_exchange_retry(after_rejection: bool) {
+    let (listener, clock, manager, config) = exchange_fixture().await;
+    let expires_at = clock.now_unix_ms() / 1000 + 1800;
+    let server = tokio::spawn(async move {
+        if after_rejection {
+            answer_exchange(&listener, Some(expires_at)).await;
+            let (mut stream, _) = listener.accept().await.expect("initial request");
+            assert_eq!(read_http(&mut stream).await.path, "/chat/completions");
+            write_json_response(
+                &mut stream,
+                "401 Unauthorized",
+                &json!({"message":"expired"}),
+            )
+            .await;
+        }
+
+        answer_exchange(&listener, None).await;
+        answer_exchange(&listener, Some(expires_at)).await;
+        let (mut stream, _) = listener.accept().await.expect("model request");
+        assert_eq!(read_http(&mut stream).await.path, "/chat/completions");
+        write_sse_response(&mut stream, &[
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ]).await;
+    });
+    let sleeps = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&sleeps);
+    let provider = CopilotProvider::with_session_manager(config, manager)
+        .expect("provider")
+        .with_clock(clock)
+        .with_retry_sleep(move |delay| {
+            recorded.lock().expect("lock").push(delay);
+            std::future::ready(())
+        });
+    let (tx, _rx) = mpsc::channel(32);
+    provider
+        .stream_turn(minimal_user_plan("hello"), tx)
+        .await
+        .expect("retry exchange");
+    assert_eq!(*sleeps.lock().expect("lock"), [Duration::from_secs(3)]);
+    server.await.expect("server");
+}
+
+#[tokio::test]
+async fn transient_exchange_falls_back_only_during_proactive_refresh() {
+    let (listener, clock, manager, _) = exchange_fixture().await;
+    let expires_at = clock.now_unix_ms() / 1000 + 1800;
+    let server = tokio::spawn(async move {
+        answer_exchange(&listener, Some(expires_at)).await;
+        for _ in 0..3 {
+            answer_exchange(&listener, None).await;
+        }
+    });
+    let lease = manager.ensure_session().await.expect("first lease");
+    clock.advance_ms(1_501_000);
+    assert_eq!(manager.ensure_session().await.expect("still valid"), lease);
+    assert!(matches!(
+        manager
+            .force_refresh_session(Some(&lease.secret_handle))
+            .await,
+        Err(CopilotError::TokenExchangeFailed { status: 503, .. })
+    ));
+    clock.advance_ms(300_000);
+    assert!(matches!(
+        manager.ensure_session().await,
+        Err(CopilotError::TokenExchangeFailed { status: 503, .. })
+    ));
+    server.await.expect("server");
+}
+
 #[tokio::test]
 async fn token_exchange_scrubs_secrets_rejects_malformed_or_untrusted_payloads_and_revokes_on_invalidate()
  {

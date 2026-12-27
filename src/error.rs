@@ -131,6 +131,20 @@ pub enum CopilotError {
 }
 
 impl CopilotError {
+    pub(crate) fn is_transient_request_failure(&self) -> bool {
+        if let Self::Broker(error) = self {
+            return oms_provider_support::is_retryable_sdk_error(error);
+        }
+
+        matches!(
+            self,
+            Self::TokenExchangeFailed {
+                retryable: true,
+                ..
+            }
+        )
+    }
+
     /// Returns `true` if this error is an RFC-0001 B4 malformed native correlation rejection.
     pub const fn is_malformed_native_correlation(&self) -> bool {
         matches!(self, Self::MalformedNativeCorrelation { .. })
