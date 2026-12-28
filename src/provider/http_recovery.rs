@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use oms_provider_support::{PendingTurnCommit, PreDeltaAttemptOutcome, is_retryable_sdk_error};
+use oms_provider_support::{PendingTurnCommit, PreDeltaAttemptOutcome};
 use oms_sdk::SdkError;
 use oms_security_runtime::ScopedHttpCredentialBroker;
 
@@ -15,17 +15,18 @@ use crate::{
 pub(super) fn classify_request_error(
     error: CopilotError,
 ) -> PreDeltaAttemptOutcome<PendingTurnCommit, CopilotError> {
-    let CopilotError::Broker(sdk_err) = &error else {
-        return PreDeltaAttemptOutcome::FatalError(error);
-    };
-    if !is_retryable_sdk_error(sdk_err) {
+    if !error.is_transient_request_failure() {
         return PreDeltaAttemptOutcome::FatalError(error);
     }
 
-    let retry_after = match sdk_err {
-        SdkError::ProviderRejected { retry_after, .. } => *retry_after,
-        _ => None,
-    };
+    let retry_after =
+        if let CopilotError::Broker(SdkError::ProviderRejected { retry_after, .. })
+        | CopilotError::TokenExchangeFailed { retry_after, .. } = &error
+        {
+            *retry_after
+        } else {
+            None
+        };
     PreDeltaAttemptOutcome::RetryableError {
         error,
         emitted_any_delta: false,

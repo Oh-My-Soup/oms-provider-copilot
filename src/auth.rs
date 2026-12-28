@@ -533,9 +533,8 @@ impl CopilotSessionManager {
         }
     }
 
-    /// Return a fresh [`CopilotSessionLease`], using the cached lease when valid or performing a
-    /// single-flight `/copilot_internal/v2/token` exchange when absent, within the proactive
-    /// refresh skew window, or expired.
+    /// Refresh proactively, keeping the current lease during a temporary outage only until
+    /// expiry. Explicit refusals and failed authorization checks still end the request.
     pub async fn ensure_session(&self) -> Result<CopilotSessionLease, CopilotError> {
         let now_ms = self.clock.now_unix_ms();
         if let Some(lease) = self.cached_lease() {
@@ -543,7 +542,18 @@ impl CopilotSessionManager {
                 return Ok(lease);
             }
         }
-        self.refresh_session_inner(false, None).await
+        self.refresh_session_inner(false, None)
+            .await
+            .or_else(|error| {
+                if !error.is_transient_request_failure() {
+                    return Err(error);
+                }
+
+                // An exchange can outlive the old lease, or another caller may invalidate it.
+                self.cached_lease()
+                    .filter(|lease| !lease.is_expired_at(self.clock.now_unix_ms()))
+                    .ok_or(error)
+            })
     }
 
     /// Force a fresh `/copilot_internal/v2/token` exchange (for example after an upstream HTTP 401),
